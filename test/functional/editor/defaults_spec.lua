@@ -8,9 +8,10 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it = t.describe, t.it
 describe('default', function()
   describe('autocommands', function()
-    it('nvim_terminal.TermClose closes terminal with default shell on success', function()
+    it('nvim.terminal.TermClose closes terminal with default shell on success', function()
       n.clear()
       n.api.nvim_set_option_value('shell', n.testprg('shell-test'), {})
       n.command('set shellcmdflag=EXIT shellredir= shellpipe= shellquote= shellxquote=')
@@ -19,12 +20,11 @@ describe('default', function()
       n.command('let g:n=0')
       n.command('au BufEnter * let g:n = g:n + 1')
 
-      n.command('terminal')
-      t.eq(1, n.eval('get(g:, "n", 0)'))
+      t.eq(1, n.exec_lua('vim.cmd.terminal(); return vim.g.n'))
 
       t.retry(nil, 1000, function()
         t.neq('terminal', n.api.nvim_get_option_value('buftype', { buf = 0 }))
-        t.eq(2, n.eval('get(g:, "n", 0)'))
+        t.eq(2, n.eval('g:n'))
       end)
     end)
   end)
@@ -32,7 +32,7 @@ describe('default', function()
   describe('popupmenu', function()
     it('can be disabled by user', function()
       n.clear {
-        args = { '+autocmd! nvim_popupmenu', '+aunmenu PopUp' },
+        args = { '+autocmd! nvim.popupmenu', '+aunmenu PopUp' },
       }
       local screen = Screen.new(40, 8)
       n.insert([[
@@ -101,8 +101,8 @@ describe('default', function()
         screen:set_default_attr_ids({
           [1] = { foreground = Screen.colors.NvimDarkGray4 },
           [2] = {
-            foreground = Screen.colors.NvimDarkGray3,
-            background = Screen.colors.NvimLightGray3,
+            foreground = Screen.colors.NvimLightGray2,
+            background = Screen.colors.NvimDarkGray4,
           },
           [3] = {
             foreground = Screen.colors.NvimLightGrey1,
@@ -119,7 +119,9 @@ describe('default', function()
           [[testing <CR> /?\!3]],
           [[testing <CR> /?\!4]],
         })
-        n.feed('gg0vf!o*')
+        n.feed('gg0vf!')
+        n.poke_eventloop()
+        n.feed('*')
         screen:expect([[
           {3:testing <CR> /?\!}1                                          |
           {4:^testing <CR> /?\!}2                                          |
@@ -127,7 +129,7 @@ describe('default', function()
           {3:testing <CR> /?\!}4                                          |
           {1:~                                                           }|*2
           {2:[No Name] [+]                             2,1            All}|
-          /\Vtesting <CR> \/?\\!                    [2/4]             |
+          /\Vtesting <CR> /?\\!                     [2/4]             |
         ]])
         n.feed('n')
         screen:expect([[
@@ -137,9 +139,11 @@ describe('default', function()
           {3:testing <CR> /?\!}4                                          |
           {1:~                                                           }|*2
           {2:[No Name] [+]                             3,1            All}|
-          /\Vtesting <CR> \/?\\!                    [3/4]             |
+          /\Vtesting <CR> /?\\!                     [3/4]             |
         ]])
-        n.feed('G0vf!o#')
+        n.feed('G0vf!')
+        n.poke_eventloop()
+        n.feed('#')
         screen:expect([[
           {3:testing <CR> /?\!}1                                          |
           {3:testing <CR> /?\!}2                                          |
@@ -163,7 +167,7 @@ describe('default', function()
     end)
 
     describe('unimpaired-style mappings', function()
-      it('show the command ouptut when successful', function()
+      it('show the command output when successful', function()
         n.clear({ args_rm = { '--cmd' } })
         local screen = Screen.new(40, 8)
         n.fn.setqflist({
@@ -176,8 +180,8 @@ describe('default', function()
         screen:set_default_attr_ids({
           [1] = { foreground = Screen.colors.NvimDarkGrey4 },
           [2] = {
-            background = Screen.colors.NvimLightGray3,
-            foreground = Screen.colors.NvimDarkGrey3,
+            background = Screen.colors.NvimDarkGrey4,
+            foreground = Screen.colors.NvimLightGray2,
           },
         })
         screen:expect({
@@ -196,8 +200,8 @@ describe('default', function()
         screen:set_default_attr_ids({
           [1] = { foreground = Screen.colors.NvimDarkGray4 },
           [2] = {
-            background = Screen.colors.NvimLightGrey3,
-            foreground = Screen.colors.NvimDarkGray3,
+            background = Screen.colors.NvimDarkGray4,
+            foreground = Screen.colors.NvimLightGrey2,
           },
           [3] = { foreground = Screen.colors.NvimLightRed },
           [4] = { foreground = Screen.colors.NvimLightCyan },

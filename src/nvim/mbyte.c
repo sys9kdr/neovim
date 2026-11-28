@@ -48,11 +48,11 @@
 #include "nvim/errors.h"
 #include "nvim/eval/typval.h"
 #include "nvim/eval/typval_defs.h"
-#include "nvim/getchar.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/grid.h"
 #include "nvim/iconv_defs.h"
+#include "nvim/input.h"
 #include "nvim/keycodes.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mark.h"
@@ -70,22 +70,13 @@
 #include "nvim/types_defs.h"
 #include "nvim/vim_defs.h"
 
-typedef struct {
-  int rangeStart;
-  int rangeEnd;
-  int step;
-  int offset;
-} convertStruct;
-
 struct interval {
   int first;
   int last;
 };
 
 // uncrustify:off
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "mbyte.c.generated.h"
-#endif
+#include "mbyte.c.generated.h"
 // uncrustify:on
 
 static const char e_list_item_nr_is_not_list[]
@@ -191,93 +182,95 @@ enc_canon_table[] = {
   { "ucs-2le",         ENC_UNICODE + ENC_ENDIAN_L + ENC_2BYTE, 0 },
 #define IDX_UTF16       19
   { "utf-16",          ENC_UNICODE + ENC_ENDIAN_B + ENC_2WORD, 0 },
-#define IDX_UTF16LE     20
+#define IDX_UTF16BE     20
+  { "utf-16be",        ENC_UNICODE + ENC_ENDIAN_B + ENC_2WORD, 0 },
+#define IDX_UTF16LE     21
   { "utf-16le",        ENC_UNICODE + ENC_ENDIAN_L + ENC_2WORD, 0 },
-#define IDX_UCS4        21
+#define IDX_UCS4        22
   { "ucs-4",           ENC_UNICODE + ENC_ENDIAN_B + ENC_4BYTE, 0 },
-#define IDX_UCS4LE      22
+#define IDX_UCS4LE      23
   { "ucs-4le",         ENC_UNICODE + ENC_ENDIAN_L + ENC_4BYTE, 0 },
 
   // For debugging DBCS encoding on Unix.
-#define IDX_DEBUG       23
+#define IDX_DEBUG       24
   { "debug",           ENC_DBCS,               DBCS_DEBUG },
-#define IDX_EUC_JP      24
+#define IDX_EUC_JP      25
   { "euc-jp",          ENC_DBCS,               DBCS_JPNU },
-#define IDX_SJIS        25
+#define IDX_SJIS        26
   { "sjis",            ENC_DBCS,               DBCS_JPN },
-#define IDX_EUC_KR      26
+#define IDX_EUC_KR      27
   { "euc-kr",          ENC_DBCS,               DBCS_KORU },
-#define IDX_EUC_CN      27
+#define IDX_EUC_CN      28
   { "euc-cn",          ENC_DBCS,               DBCS_CHSU },
-#define IDX_EUC_TW      28
+#define IDX_EUC_TW      29
   { "euc-tw",          ENC_DBCS,               DBCS_CHTU },
-#define IDX_BIG5        29
+#define IDX_BIG5        30
   { "big5",            ENC_DBCS,               DBCS_CHT },
 
   // MS-DOS and MS-Windows codepages are included here, so that they can be
   // used on Unix too.  Most of them are similar to ISO-8859 encodings, but
   // not exactly the same.
-#define IDX_CP437       30
+#define IDX_CP437       31
   { "cp437",           ENC_8BIT,               437 },   // like iso-8859-1
-#define IDX_CP737       31
+#define IDX_CP737       32
   { "cp737",           ENC_8BIT,               737 },   // like iso-8859-7
-#define IDX_CP775       32
+#define IDX_CP775       33
   { "cp775",           ENC_8BIT,               775 },   // Baltic
-#define IDX_CP850       33
+#define IDX_CP850       34
   { "cp850",           ENC_8BIT,               850 },   // like iso-8859-4
-#define IDX_CP852       34
+#define IDX_CP852       35
   { "cp852",           ENC_8BIT,               852 },   // like iso-8859-1
-#define IDX_CP855       35
+#define IDX_CP855       36
   { "cp855",           ENC_8BIT,               855 },   // like iso-8859-2
-#define IDX_CP857       36
+#define IDX_CP857       37
   { "cp857",           ENC_8BIT,               857 },   // like iso-8859-5
-#define IDX_CP860       37
+#define IDX_CP860       38
   { "cp860",           ENC_8BIT,               860 },   // like iso-8859-9
-#define IDX_CP861       38
+#define IDX_CP861       39
   { "cp861",           ENC_8BIT,               861 },   // like iso-8859-1
-#define IDX_CP862       39
+#define IDX_CP862       40
   { "cp862",           ENC_8BIT,               862 },   // like iso-8859-1
-#define IDX_CP863       40
+#define IDX_CP863       41
   { "cp863",           ENC_8BIT,               863 },   // like iso-8859-8
-#define IDX_CP865       41
+#define IDX_CP865       42
   { "cp865",           ENC_8BIT,               865 },   // like iso-8859-1
-#define IDX_CP866       42
+#define IDX_CP866       43
   { "cp866",           ENC_8BIT,               866 },   // like iso-8859-5
-#define IDX_CP869       43
+#define IDX_CP869       44
   { "cp869",           ENC_8BIT,               869 },   // like iso-8859-7
-#define IDX_CP874       44
+#define IDX_CP874       45
   { "cp874",           ENC_8BIT,               874 },   // Thai
-#define IDX_CP932       45
+#define IDX_CP932       46
   { "cp932",           ENC_DBCS,               DBCS_JPN },
-#define IDX_CP936       46
+#define IDX_CP936       47
   { "cp936",           ENC_DBCS,               DBCS_CHS },
-#define IDX_CP949       47
+#define IDX_CP949       48
   { "cp949",           ENC_DBCS,               DBCS_KOR },
-#define IDX_CP950       48
+#define IDX_CP950       49
   { "cp950",           ENC_DBCS,               DBCS_CHT },
-#define IDX_CP1250      49
+#define IDX_CP1250      50
   { "cp1250",          ENC_8BIT,               1250 },   // Czech, Polish, etc.
-#define IDX_CP1251      50
+#define IDX_CP1251      51
   { "cp1251",          ENC_8BIT,               1251 },   // Cyrillic
   // cp1252 is considered to be equal to latin1
-#define IDX_CP1253      51
+#define IDX_CP1253      52
   { "cp1253",          ENC_8BIT,               1253 },   // Greek
-#define IDX_CP1254      52
+#define IDX_CP1254      53
   { "cp1254",          ENC_8BIT,               1254 },   // Turkish
-#define IDX_CP1255      53
+#define IDX_CP1255      54
   { "cp1255",          ENC_8BIT,               1255 },   // Hebrew
-#define IDX_CP1256      54
+#define IDX_CP1256      55
   { "cp1256",          ENC_8BIT,               1256 },   // Arabic
-#define IDX_CP1257      55
+#define IDX_CP1257      56
   { "cp1257",          ENC_8BIT,               1257 },   // Baltic
-#define IDX_CP1258      56
+#define IDX_CP1258      57
   { "cp1258",          ENC_8BIT,               1258 },   // Vietnamese
 
-#define IDX_MACROMAN    57
+#define IDX_MACROMAN    58
   { "macroman",        ENC_8BIT + ENC_MACROMAN, 0 },      // Mac OS
-#define IDX_HPROMAN8    58
+#define IDX_HPROMAN8    59
   { "hp-roman8",       ENC_8BIT,               0 },       // HP Roman8
-#define IDX_COUNT       59
+#define IDX_COUNT       60
 };
 
 // Aliases for encoding names.
@@ -286,6 +279,7 @@ static struct
 enc_alias_table[] = {
   { "ansi",            IDX_LATIN_1 },
   { "iso-8859-1",      IDX_LATIN_1 },
+  { "iso-8859",        IDX_LATIN_1 },
   { "latin2",          IDX_ISO_2 },
   { "latin3",          IDX_ISO_3 },
   { "latin4",          IDX_ISO_4 },
@@ -308,8 +302,8 @@ enc_alias_table[] = {
   { "ucs-2be",         IDX_UCS2 },
   { "ucs2le",          IDX_UCS2LE },
   { "utf16",           IDX_UTF16 },
-  { "utf16be",         IDX_UTF16 },
-  { "utf-16be",        IDX_UTF16 },
+  { "utf16be",         IDX_UTF16BE },
+  { "utf-16be",        IDX_UTF16BE },
   { "utf16le",         IDX_UTF16LE },
   { "ucs4",            IDX_UCS4 },
   { "ucs4be",          IDX_UCS4 },
@@ -405,6 +399,7 @@ int bomb_size(void)
 
 // Remove all BOM from "s" by moving remaining text.
 void remove_bom(char *s)
+  FUNC_ATTR_NONNULL_ALL
 {
   char *p = s;
 
@@ -417,11 +412,11 @@ void remove_bom(char *s)
   }
 }
 
-// Get class of pointer:
-// 0 for blank or NUL
-// 1 for punctuation
-// 2 for an (ASCII) word character
-// >2 for other word characters
+/// Get class of pointer:
+/// 0 for blank or NUL
+/// 1 for punctuation
+/// 2 for an alphanumeric word character
+/// >2 for other word characters, including CJK and emoji
 int mb_get_class(const char *p)
   FUNC_ATTR_PURE
 {
@@ -444,6 +439,7 @@ int mb_get_class_tab(const char *p, const uint64_t *const chartab)
 }
 
 static bool prop_is_emojilike(const utf8proc_property_t *prop)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   return prop->boundclass == UTF8PROC_BOUNDCLASS_EXTENDED_PICTOGRAPHIC
          || prop->boundclass == UTF8PROC_BOUNDCLASS_REGIONAL_INDICATOR;
@@ -455,6 +451,7 @@ static bool prop_is_emojilike(const utf8proc_property_t *prop)
 /// When p_ambw is "double", return 2 for a character with East Asian Width
 /// class 'A'(mbiguous).
 int utf_char2cells(int c)
+  FUNC_ATTR_PURE
 {
   if (c < 0x80) {
     return 1;
@@ -489,34 +486,33 @@ int utf_char2cells(int c)
   return 1;
 }
 
+/// Return number of display cells occupied by character at "*p".
+/// A TAB is counted as two cells: "^I" or four: "<09>".
+///
+/// Consider using utf_ClusterInfo() instead to calculate both
+/// byte length and cell width of a printable cluster at once
+///
+/// @param p
+///
+/// @return number of display cells.
+int ptr2cells(const char *p_in)
+{
+  return utf_ClusterInfo(utf_ptr2StrCharInfo((char *)p_in)).cells;
+}
+
 /// Return the number of display cells character at "*p" occupies.
-/// This doesn't take care of unprintable characters, use ptr2cells() for that.
+///
+/// This considers all ASCII bytes to have width "1". Use ptr2cells()
+/// for 'display' style printing of unprintable ASCII.
 int utf_ptr2cells(const char *p_in)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   const uint8_t *p = (const uint8_t *)p_in;
-  // Need to convert to a character number.
-  if ((*p) >= 0x80) {
-    int len = utf8len_tab[*p];
-    int32_t c = utf_ptr2CharInfo_impl(p, (uintptr_t)len);
-    // An illegal byte is displayed as <xx>.
-    if (c <= 0) {
-      return 4;
-    }
-    // If the char is ASCII it must be an overlong sequence.
-    if (c < 0x80) {
-      return char2cells(c);
-    }
-    int cells = utf_char2cells(c);
-    if (cells == 1 && p_emoji
-        && prop_is_emojilike(utf8proc_get_property(c))) {
-      int c2 = utf_ptr2char(p_in + len);
-      if (c2 == 0xFE0F) {
-        return 2;  // emoji presentation
-      }
-    }
-    return cells;
+  if (*p < 0x80) {
+    return 1;
   }
-  return 1;
+
+  return ptr2cells(p_in);
 }
 
 /// Convert a UTF-8 byte sequence to a character number.
@@ -589,69 +585,51 @@ ret:
 #undef CHECK
 }
 
-/// Like utf_ptr2cells(), but limit string length to "size".
-/// For an empty string or truncated character returns 1.
-int utf_ptr2cells_len(const char *p, int size)
-{
-  // Need to convert to a wide character.
-  if (size > 0 && (uint8_t)(*p) >= 0x80) {
-    int len = utf_ptr2len_len(p, size);
-    if (len < utf8len_tab[(uint8_t)(*p)]) {
-      return 1;        // truncated
-    }
-    int c = utf_ptr2char(p);
-    // An illegal byte is displayed as <xx>.
-    if (utf_ptr2len(p) == 1 || c == NUL) {
-      return 4;
-    }
-    // If the char is ASCII it must be an overlong sequence.
-    if (c < 0x80) {
-      return char2cells(c);
-    }
-    int cells = utf_char2cells(c);
-    if (cells == 1 && p_emoji && size > len
-        && prop_is_emojilike(utf8proc_get_property(c))
-        && utf_ptr2len_len(p + len, size - len) == utf8len_tab[(uint8_t)p[len]]) {
-      int c2 = utf_ptr2char(p + len);
-      if (c2 == 0xFE0F) {
-        return 2;  // emoji presentation
-      }
-    }
-    return cells;
-  }
-  return 1;
-}
-
 /// Calculate the number of cells occupied by string `str`.
+///
+/// Unprintable bytes have the same width as ptr2cells()
+/// would return i.e. 2 or 4 cells. Unprintable unicode might
+/// be up to 6 cells. "uhex" flag of 'display' applies, as well
+/// as 'ambiwidth' and setcellwidths() overrides.
+///
+/// The width of unprintable chars is expected to be same as the width of
+/// the result of strtrans() although this has not been verified in every edge case.
 ///
 /// @param str The source string, may not be NULL, must be a NUL-terminated
 ///            string.
 /// @return The number of cells occupied by string `str`
-size_t mb_string2cells(const char *str)
+int mb_string2cells(const char *str)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
-  size_t clen = 0;
+  int clen = 0;
 
-  for (const char *p = str; *p != NUL; p += utfc_ptr2len(p)) {
-    clen += (size_t)utf_ptr2cells(p);
+  StrCharInfo ci = utf_ptr2StrCharInfo((char *)str);
+  while (*ci.ptr != NUL) {
+    ClusterInfo cli = utf_ClusterInfo(ci);
+    clen += cli.cells;
+    ci = cli.next;
   }
 
   return clen;
 }
 
-/// Get the number of cells occupied by string `str` with maximum length `size`
+/// Get the number of cells occupied by string `str` with length `size`
 ///
 /// @param str The source string, may not be NULL, must be a NUL-terminated
 ///            string.
-/// @param size maximum length of string. It will terminate on earlier NUL.
+/// @param size exact length of string. It will NOT terminate on earlier NUL.
 /// @return The number of cells occupied by string `str`
-size_t mb_string2cells_len(const char *str, size_t size)
-  FUNC_ATTR_NONNULL_ARG(1)
+int mb_string2cells_len(const char *str, size_t size)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ARG(1)
 {
-  size_t clen = 0;
+  int clen = 0;
+  int len = (int)size;
 
-  for (const char *p = str; *p != NUL && p < str + size;
-       p += utfc_ptr2len_len(p, (int)size - (int)(p - str))) {
-    clen += (size_t)utf_ptr2cells_len(p, (int)size - (int)(p - str));
+  StrCharInfo ci = utf_ptr2StrCharInfo_len((char *)str, len);
+  while (len > 0) {
+    ClusterInfo cli = utf_ClusterInfo_len(ci, &len);
+    clen += cli.cells;
+    ci = cli.next;
   }
 
   return clen;
@@ -741,6 +719,7 @@ int utf_ptr2char(const char *const p_in)
 // If byte sequence is illegal or incomplete, returns -1 and does not advance
 // "s".
 static int utf_safe_read_char_adv(const char **s, size_t *n)
+  FUNC_ATTR_NONNULL_ARG(2)
 {
   if (*n == 0) {  // end of buffer
     return 0;
@@ -780,6 +759,7 @@ static int utf_safe_read_char_adv(const char **s, size_t *n)
 // Get character at **pp and advance *pp to the next character.
 // Note: composing characters are skipped!
 int mb_ptr2char_adv(const char **const pp)
+  FUNC_ATTR_NONNULL_ALL
 {
   int c = utf_ptr2char(*pp);
   *pp += utfc_ptr2len(*pp);
@@ -789,18 +769,11 @@ int mb_ptr2char_adv(const char **const pp)
 // Get character at **pp and advance *pp to the next character.
 // Note: composing characters are returned as separate characters.
 int mb_cptr2char_adv(const char **pp)
+  FUNC_ATTR_NONNULL_ALL
 {
   int c = utf_ptr2char(*pp);
   *pp += utf_ptr2len(*pp);
   return c;
-}
-
-/// When "c" is the first char of a string, determine if it needs to be prefixed
-/// by a space byte to be drawn correctly, and not merge with the space left of
-/// the string.
-bool utf_iscomposing_first(int c)
-{
-  return c >= 128 && !utf8proc_grapheme_break(' ', c);
 }
 
 /// Check if the character pointed to by "p2" is a composing character when it
@@ -846,69 +819,6 @@ bool utf_iscomposing(int c1, int c2, GraphemeState *state)
           || arabic_combine(c1, c2));
 }
 
-/// Get the screen char at the beginning of a string
-///
-/// Caller is expected to check for things like unprintable chars etc
-/// If first char in string is a composing char, prepend a space to display it correctly.
-///
-/// If "p" starts with an invalid sequence, zero is returned.
-///
-/// @param[out] firstc (required) The first codepoint of the screen char,
-///                    or the first byte of an invalid sequence
-///
-/// @return the char
-schar_T utfc_ptr2schar(const char *p, int *firstc)
-  FUNC_ATTR_NONNULL_ALL
-{
-  int c = utf_ptr2char(p);
-  *firstc = c;  // NOT optional, you are gonna need it
-  bool first_compose = utf_iscomposing_first(c);
-  size_t maxlen = MAX_SCHAR_SIZE - 1 - first_compose;
-  size_t len = (size_t)utfc_ptr2len_len(p, (int)maxlen);
-
-  if (len == 1 && (uint8_t)(*p) >= 0x80) {
-    return 0;  // invalid sequence
-  }
-
-  return schar_from_buf_first(p, len, first_compose);
-}
-
-/// Get the screen char from a char with a known length
-///
-/// Like utfc_ptr2schar but use no more than p[maxlen].
-schar_T utfc_ptrlen2schar(const char *p, int len, int *firstc)
-  FUNC_ATTR_NONNULL_ALL
-{
-  if ((len == 1 && (uint8_t)(*p) >= 0x80) || len == 0) {
-    // invalid or truncated sequence
-    *firstc = (uint8_t)(*p);
-    return 0;
-  }
-
-  int c = utf_ptr2char(p);
-  *firstc = c;
-  bool first_compose = utf_iscomposing_first(c);
-  int maxlen = MAX_SCHAR_SIZE - 1 - first_compose;
-  if (len > maxlen) {
-    len = utfc_ptr2len_len(p, maxlen);
-  }
-
-  return schar_from_buf_first(p, (size_t)len, first_compose);
-}
-
-/// Caller must ensure there is space for `first_compose`
-static schar_T schar_from_buf_first(const char *buf, size_t len, bool first_compose)
-{
-  if (first_compose) {
-    char cbuf[MAX_SCHAR_SIZE];
-    cbuf[0] = ' ';
-    memcpy(cbuf + 1, buf, len);
-    return schar_from_buf(cbuf, len + 1);
-  } else {
-    return schar_from_buf(buf, len);
-  }
-}
-
 /// Get the length of a UTF-8 byte sequence representing a single codepoint
 ///
 /// @param[in]  p  UTF-8 string.
@@ -930,11 +840,11 @@ int utf_ptr2len(const char *const p_in)
   }
   return len;
 }
-
 // Return length of UTF-8 character, obtained from the first byte.
 // "b" must be between 0 and 255!
 // Returns 1 for an invalid first byte value.
 int utf_byte2len(int b)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   return utf8len_tab[b];
 }
@@ -946,6 +856,7 @@ int utf_byte2len(int b)
 // Returns number > "size" for an incomplete byte sequence.
 // Never returns zero.
 int utf_ptr2len_len(const char *p, int size)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL FUNC_ATTR_WARN_UNUSED_RESULT
 {
   int m;
 
@@ -1008,6 +919,7 @@ int utfc_ptr2len(const char *const p)
 /// Returns 0 for an empty string.
 /// Returns 1 for an illegal char or an incomplete byte sequence.
 int utfc_ptr2len_len(const char *p, int size)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   if (size < 1 || *p == NUL) {
     return 0;
@@ -1053,6 +965,7 @@ int utfc_ptr2len_len(const char *p, int size)
 
 /// Determine how many bytes certain unicode codepoint will occupy
 int utf_char2len(const int c)
+  FUNC_ATTR_CONST FUNC_ATTR_WARN_UNUSED_RESULT
 {
   if (c < 0x80) {
     return 1;
@@ -1076,6 +989,7 @@ int utf_char2len(const int c)
 ///                  must have room for at least 6 bytes
 /// @return Number of bytes (1-6).
 int utf_char2bytes(const int c, char *const buf)
+  FUNC_ATTR_NONNULL_ALL
 {
   if (c < 0x80) {  // 7 bits
     buf[0] = (char)c;
@@ -1125,9 +1039,19 @@ int utf_char2bytes(const int c, char *const buf)
 /// Based on code from Markus Kuhn.
 /// Returns false for negative values.
 bool utf_iscomposing_legacy(int c)
+  FUNC_ATTR_PURE
 {
   const utf8proc_property_t *prop = utf8proc_get_property(c);
   return prop->category == UTF8PROC_CATEGORY_MN || prop->category == UTF8PROC_CATEGORY_ME;
+}
+
+/// Checks that `c` is alphanumeric per Unicode (letter, mark or number, category L*, M*, N*), in
+/// any script: "é", "あ", "٣". Marks keep a decomposed letter whole ("e" + U+0301).
+bool utf_isalnum(int c)
+  FUNC_ATTR_PURE
+{
+  const utf8proc_property_t *prop = utf8proc_get_property(c);
+  return prop->category >= UTF8PROC_CATEGORY_LU && prop->category <= UTF8PROC_CATEGORY_NO;
 }
 
 #ifdef __SSE2__
@@ -1174,7 +1098,7 @@ bool utf_printable(int c)
 
 // Return true if "c" is in "table".
 static bool intable(const struct interval *table, size_t n_items, int c)
-  FUNC_ATTR_PURE
+  FUNC_ATTR_CONST
 {
   assert(n_items > 0);
   // first quick check for Latin1 etc. characters
@@ -1202,11 +1126,11 @@ static bool intable(const struct interval *table, size_t n_items, int c)
 // Return true for characters that can be displayed in a normal way.
 // Only for characters of 0x100 and above!
 bool utf_printable(int c)
-  FUNC_ATTR_PURE
+  FUNC_ATTR_CONST
 {
   // Sorted list of non-overlapping intervals.
   // 0xd800-0xdfff is reserved for UTF-16, actually illegal.
-  static struct interval nonprint[] = {
+  static const struct interval nonprint[] = {
     { 0x070f, 0x070f }, { 0x180b, 0x180e }, { 0x200b, 0x200f }, { 0x202a, 0x202e },
     { 0x2060, 0x206f }, { 0xd800, 0xdfff }, { 0xfeff, 0xfeff }, { 0xfff9, 0xfffb },
     { 0xfffe, 0xffff }
@@ -1222,6 +1146,7 @@ bool utf_printable(int c)
 // 1: punctuation
 // 2 or bigger: some class of word character.
 int utf_class(const int c)
+  FUNC_ATTR_PURE
 {
   return utf_class_tab(c, curbuf->b_chartab);
 }
@@ -1274,7 +1199,7 @@ int utf_class_tab(const int c, const uint64_t *const chartab)
     { 0x202f, 0x202f, 0 },
     { 0x2030, 0x205e, 1 },              // punctuation and symbols
     { 0x205f, 0x205f, 0 },
-    { 0x2060, 0x27ff, 1 },              // punctuation and symbols
+    { 0x2060, 0x206f, 1 },              // punctuation and symbols
     { 0x2070, 0x207f, 0x2070 },         // superscript
     { 0x2080, 0x2094, 0x2080 },         // subscript
     { 0x20a0, 0x27ff, 1 },              // all kinds of symbols
@@ -1344,6 +1269,7 @@ int utf_class_tab(const int c, const uint64_t *const chartab)
 }
 
 bool utf_ambiguous_width(const char *p)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   // be quick if there is nothing to print or ASCII-only
   if (p[0] == NUL || p[1] == NUL) {
@@ -1366,6 +1292,7 @@ bool utf_ambiguous_width(const char *p)
 // Return the folded-case equivalent of "a", which is a UCS-4 character.  Uses
 // full case folding.
 int utf_fold(int a)
+  FUNC_ATTR_PURE
 {
   if (a < 0x80) {
     // be fast for ASCII
@@ -1454,6 +1381,7 @@ bool mb_isalpha(int a)
 }
 
 int utf_strnicmp(const char *s1, const char *s2, size_t n1, size_t n2)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   int c1, c2;
   char buffer[6];
@@ -1649,7 +1577,7 @@ void mb_utflen(const char *s, size_t len, size_t *codepoints, size_t *codeunits)
 }
 
 ssize_t mb_utf_index_to_bytes(const char *s, size_t len, size_t index, bool use_utf16_units)
-  FUNC_ATTR_NONNULL_ALL
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   size_t count = 0;
   size_t clen;
@@ -1666,7 +1594,9 @@ ssize_t mb_utf_index_to_bytes(const char *s, size_t len, size_t index, bool use_
       count++;
     }
     if (count >= index) {
-      return (ssize_t)(i + clen);
+      // "clen" can exceed the remaining bytes for an incomplete sequence at the
+      // end of the string, so clamp to "len".
+      return (ssize_t)MIN(i + clen, len);
     }
   }
   return -1;
@@ -1680,6 +1610,7 @@ ssize_t mb_utf_index_to_bytes(const char *s, size_t len, size_t index, bool use_
 /// @return  zero if s1 and s2 are equal (ignoring case), the difference between
 ///          two characters otherwise.
 int mb_strnicmp(const char *s1, const char *s2, const size_t nn)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   return utf_strnicmp(s1, s2, nn, nn);
 }
@@ -1697,6 +1628,7 @@ int mb_strnicmp(const char *s1, const char *s2, const size_t nn)
 ///
 /// @return 0 if strings are equal, <0 if s1 < s2, >0 if s1 > s2.
 int mb_stricmp(const char *s1, const char *s2)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL FUNC_ATTR_WARN_UNUSED_RESULT
 {
   return mb_strnicmp(s1, s2, MAXCOL);
 }
@@ -1741,17 +1673,24 @@ void show_utf8(void)
 /// @return true if boundclass bc always starts a new cluster regardless of what's before
 /// false negatives are allowed (perf cost, not correctness)
 static bool always_break(int bc)
+  FUNC_ATTR_CONST
 {
   return (bc == UTF8PROC_BOUNDCLASS_CONTROL);
 }
 
 /// @return true if bc2 always starts a cluster after bc1
 /// false negatives are allowed (perf cost, not correctness)
-static bool always_break_two(int bc1, int bc2)
+static bool always_break_two(int bc1, int bc2, int icb1, int icb2)
+  FUNC_ATTR_CONST
 {
+  // GB9c may join a consonant after a linker and intervening Extend characters.
+  const bool indic_context = icb2 == UTF8PROC_INDIC_CONJUNCT_BREAK_CONSONANT
+                             && (icb1 == UTF8PROC_INDIC_CONJUNCT_BREAK_LINKER
+                                 || icb1 == UTF8PROC_INDIC_CONJUNCT_BREAK_EXTEND);
   // don't check for UTF8PROC_BOUNDCLASS_CONTROL for bc2 as it either has been checked by
   // "always_break" on first iteration or when it was bc1 in the previous iteration
-  return ((bc1 != UTF8PROC_BOUNDCLASS_PREPEND && bc2 == UTF8PROC_BOUNDCLASS_OTHER)
+  return ((bc1 != UTF8PROC_BOUNDCLASS_PREPEND && bc2 == UTF8PROC_BOUNDCLASS_OTHER
+           && !indic_context)
           || (bc1 >= UTF8PROC_BOUNDCLASS_CR && bc1 <= UTF8PROC_BOUNDCLASS_CONTROL)
           || (bc2 == UTF8PROC_BOUNDCLASS_EXTENDED_PICTOGRAPHIC
               && (bc1 == UTF8PROC_BOUNDCLASS_OTHER
@@ -1763,6 +1702,7 @@ static bool always_break_two(int bc1, int bc2)
 /// If "p" points to the NUL at the end of the string return 0.
 /// Returns 0 when already at the first byte of a character.
 int utf_head_off(const char *base_in, const char *p_in)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ARG(2)
 {
   if ((uint8_t)(*p_in) < 0x80) {              // be quick for ASCII
     return 0;
@@ -1786,8 +1726,8 @@ int utf_head_off(const char *base_in, const char *p_in)
   }
   const uint8_t * const safe_end = start + last_len;
 
-  int cur_bc = utf8proc_get_property(cur_code)->boundclass;
-  if (always_break(cur_bc) || start == base) {
+  const utf8proc_property_t *cur_prop = utf8proc_get_property(cur_code);
+  if (always_break(cur_prop->boundclass) || start == base) {
     return (int)(p - start);
   }
 
@@ -1816,15 +1756,17 @@ int utf_head_off(const char *base_in, const char *p_in)
       break;
     }
 
-    int prev_bc = utf8proc_get_property(prev_code)->boundclass;
-    if (always_break_two(prev_bc, cur_bc) && !arabic_combine(prev_code, cur_code)) {
+    const utf8proc_property_t *prev_prop = utf8proc_get_property(prev_code);
+    if (always_break_two(prev_prop->boundclass, cur_prop->boundclass,
+                         prev_prop->indic_conjunct_break, cur_prop->indic_conjunct_break)
+        && !arabic_combine(prev_code, cur_code)) {
       start = cur_pos;  // prev_code cannot be a part of this cluster
       break;
     } else if (start == base) {
       break;
     }
     cur_pos = start;
-    cur_bc = prev_bc;
+    cur_prop = prev_prop;
     cur_code = prev_code;
   }
 
@@ -1848,30 +1790,77 @@ int utf_head_off(const char *base_in, const char *p_in)
   return 0;
 }
 
-/// Assumes caller already handles ascii. see `utfc_next`
-StrCharInfo utfc_next_impl(StrCharInfo cur)
+ClusterInfo utf_ClusterInfo_impl(StrCharInfo base, int *max_len)
 {
-  int32_t prev_code = cur.chr.value;
-  uint8_t *next = (uint8_t *)(cur.ptr + cur.chr.len);
+  int cells = basechar_cells_impl(base.chr);
+  int first_compose = utf_iscomposing_first(base.chr.value);
+
+  int32_t prev_code = base.chr.value;
+  uint8_t *next = (uint8_t *)(base.ptr + base.chr.len);
   GraphemeState state = GRAPHEME_STATE_INIT;
-  assert(*next >= 0x80);
+  assert(*next >= 0x80 && *max_len > 0);
+  int cluster_len = base.chr.len;
+
+  bool check_emoji = cells == 1 && p_emoji
+                     && prop_is_emojilike(utf8proc_get_property(base.chr.value));
 
   while (true) {
     uint8_t const next_len = utf8len_tab[*next];
-    int32_t const next_code = utf_ptr2CharInfo_impl(next, (uintptr_t)next_len);
-    if (!utf_iscomposing(prev_code, next_code, &state)) {
-      return (StrCharInfo){
-        .ptr = (char *)next,
-        .chr = (CharInfo){ .value = next_code, .len = (next_code < 0 ? 1 : next_len) },
+    if (next_len > *max_len) {
+      return (ClusterInfo){
+        .next = (StrCharInfo){
+          .ptr = (char *)next,
+          .chr = (CharInfo){ .value = -1, .len = 1 },
+        },
+        .cells = cells,
+        .first_compose = first_compose,
       };
+    }
+
+    int32_t const next_code = utf_ptr2CharInfo_impl(next, (uintptr_t)next_len);
+    if (next_code < 0 || !utf_iscomposing(prev_code, next_code, &state)) {
+      return (ClusterInfo){
+        .next = (StrCharInfo){
+          .ptr = (char *)next,
+          .chr = (CharInfo){ .value = next_code, .len = (next_code < 0 ? 1 : next_len) },
+        },
+        .cells = cells,
+        .first_compose = first_compose,
+      };
+    }
+
+    if (check_emoji) {
+      if (next_code == 0xFE0F) {
+        cells = 2;
+      }
+      check_emoji = false;
+    }
+
+    cluster_len += next_len;
+    if (cells == 1) {
+      /// A SpacingMark does not break the cluster (UAX#29 GB9a) but has positive
+      /// advance width (Unicode core spec D55), so it needs a cell of its own.
+      if (utf8proc_get_property(next_code)->boundclass == UTF8PROC_BOUNDCLASS_SPACINGMARK
+          || (next_code & ~1) == 0xFF9E) {  // halfwidth katakana voiced sound marks
+        // TODO(bfredl): too many places assume ASCII lead byte can never
+        // be promoted to double width. Later on we should allow this
+        if (base.chr.len != 1 && cluster_len < MAX_SCHAR_SIZE - 1 - first_compose) {
+          cells = 2;
+        }
+      }
     }
 
     prev_code = next_code;
     next += next_len;
-    if (EXPECT(*next < 0x80U, true)) {
-      return (StrCharInfo){
-        .ptr = (char *)next,
-        .chr = (CharInfo){ .value = *next, .len = 1 },
+    *max_len -= next_len;
+    if (EXPECT(*max_len > 0 && *next < 0x80U, true)) {
+      return (ClusterInfo){
+        .next = (StrCharInfo){
+          .ptr = (char *)next,
+          .chr = (CharInfo){ .value = *next, .len = 1 },
+        },
+        .cells = cells,
+        .first_compose = first_compose,
       };
     }
   }
@@ -2022,6 +2011,7 @@ bool utf_allow_break(int cc, int ncc)
 /// @param[in,out]  fp  Source of the character to copy.
 /// @param[in,out]  tp  Destination to copy to.
 void mb_copy_char(const char **const fp, char **const tp)
+  FUNC_ATTR_NONNULL_ALL
 {
   const size_t l = (size_t)utfc_ptr2len(*fp);
 
@@ -2034,6 +2024,7 @@ void mb_copy_char(const char **const fp, char **const tp)
 /// at the start of a character 0 is returned, otherwise the offset to the next
 /// character.  Can start anywhere in a stream of bytes.
 int mb_off_next(const char *base, const char *p)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ARG(2)
 {
   int head_off = utf_head_off(base, p);
 
@@ -2135,6 +2126,7 @@ void utf_find_illegal(void)
             curwin->w_cursor.col += l;
           }
         }
+        curwin->w_set_curswant = true;
         goto theend;
       }
       p += len;
@@ -2158,6 +2150,7 @@ theend:
 /// @return  true if string "s" is a valid utf-8 string.
 /// When "end" is NULL stop at the first NUL.  Otherwise stop at "end".
 bool utf_valid_string(const char *s, const char *end)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ARG(1)
 {
   const uint8_t *p = (uint8_t *)s;
 
@@ -2187,7 +2180,7 @@ void mb_adjust_cursor(void)
 }
 
 /// Checks and adjusts cursor column. Not mode-dependent.
-/// @see check_cursor_col_win
+/// @see check_cursor_col
 ///
 /// @param  win_  Places cursor on a valid column for this window.
 void mb_check_adjust_col(void *win_)
@@ -2226,6 +2219,7 @@ void mb_check_adjust_col(void *win_)
 ///
 /// @return      a pointer to the character before "*p", if there is one.
 char *mb_prevptr(char *line, char *p)
+  FUNC_ATTR_PURE
 {
   if (p > line) {
     MB_PTR_BACK(line, p);
@@ -2236,6 +2230,7 @@ char *mb_prevptr(char *line, char *p)
 /// Return the character length of "str".  Each multi-byte character (with
 /// following composing characters) counts as one.
 int mb_charlen(const char *str)
+  FUNC_ATTR_PURE
 {
   const char *p = str;
   int count;
@@ -2251,26 +2246,9 @@ int mb_charlen(const char *str)
   return count;
 }
 
-int mb_charlen2bytelen(const char *str, int charlen)
-{
-  const char *p = str;
-  int count = 0;
-
-  if (p == NULL) {
-    return 0;
-  }
-
-  for (int i = 0; *p != NUL && i < charlen; i++) {
-    int b = utfc_ptr2len(p);
-    p += b;
-    count += b;
-  }
-
-  return count;
-}
-
 /// Like mb_charlen() but for a string with specified length.
 int mb_charlen_len(const char *str, int len)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   const char *p = str;
   int count;
@@ -2331,6 +2309,7 @@ const char *mb_unescape(const char **const pp)
 
 /// Skip the Vim specific head of a 'encoding' name.
 char *enc_skip(char *p)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   if (strncmp(p, "2byte-", 6) == 0) {
     return p + 6;
@@ -2347,7 +2326,7 @@ char *enc_skip(char *p)
 ///
 /// @return  an allocated string.
 char *enc_canonize(char *enc)
-  FUNC_ATTR_NONNULL_RET
+  FUNC_ATTR_NONNULL_ALL FUNC_ATTR_NONNULL_RET
 {
   if (strcmp(enc, "default") == 0) {
     // Use the default encoding as found by set_init_1().
@@ -2382,7 +2361,7 @@ char *enc_canonize(char *enc)
   }
 
   // "iso-8859n" -> "iso-8859-n"
-  if (strncmp(p, "iso-8859", 8) == 0 && p[8] != '-') {
+  if (strncmp(p, "iso-8859", 8) == 0 && isdigit(p[8])) {
     STRMOVE(p + 9, p + 8);
     p[8] = '-';
   }
@@ -2409,6 +2388,7 @@ char *enc_canonize(char *enc)
 /// Search for an encoding alias of "name".
 /// Returns -1 when not found.
 static int enc_alias_search(const char *name)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   for (int i = 0; enc_alias_table[i].name != NULL; i++) {
     if (strcmp(name, enc_alias_table[i].name) == 0) {
@@ -2430,14 +2410,15 @@ char *enc_locale(void)
   char buf[50];
 
   const char *s;
+
 #ifdef HAVE_NL_LANGINFO_CODESET
   if (!(s = nl_langinfo(CODESET)) || *s == NUL)
 #endif
   {
     if (!(s = setlocale(LC_CTYPE, NULL)) || *s == NUL) {
-      if ((s = os_getenv("LC_ALL"))) {
-        if ((s = os_getenv("LC_CTYPE"))) {
-          s = os_getenv("LANG");
+      if ((s = os_getenv_noalloc("LC_ALL"))) {
+        if ((s = os_getenv_noalloc("LC_CTYPE"))) {
+          s = os_getenv_noalloc("LANG");
         }
       }
     }
@@ -2527,6 +2508,7 @@ void *my_iconv_open(char *to, char *from)
 // If resultlenp is not NULL, sets it to the result length in bytes.
 static char *iconv_string(const vimconv_T *const vcp, const char *str, size_t slen,
                           size_t *unconvlenp, size_t *resultlenp)
+  FUNC_ATTR_NONNULL_ARG(1)
 {
   char *to;
   size_t len = 0;
@@ -2634,6 +2616,7 @@ void f_iconv(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 ///
 /// @return  FAIL when conversion is not supported, OK otherwise.
 int convert_setup(vimconv_T *vcp, char *from, char *to)
+  FUNC_ATTR_NONNULL_ARG(1)
 {
   return convert_setup_ext(vcp, from, true, to, true);
 }
@@ -2642,6 +2625,7 @@ int convert_setup(vimconv_T *vcp, char *from, char *to)
 /// "from" unicode charsets be considered utf-8.  Same for "to".
 int convert_setup_ext(vimconv_T *vcp, char *from, bool from_unicode_is_utf8, char *to,
                       bool to_unicode_is_utf8)
+  FUNC_ATTR_NONNULL_ARG(1)
 {
   int from_is_utf8;
   int to_is_utf8;
@@ -2878,6 +2862,7 @@ static size_t cw_table_size = 0;
 /// @param c The source character.
 /// @return 1 or 2 when `c` is in the cellwidth table, 0 if not.
 static int cw_value(int c)
+  FUNC_ATTR_PURE
 {
   if (cw_table == NULL) {
     return 0;
@@ -2905,6 +2890,7 @@ static int cw_value(int c)
 }
 
 static int tv_nr_compare(const void *a1, const void *a2)
+  FUNC_ATTR_PURE FUNC_ATTR_NONNULL_ALL
 {
   const listitem_T *const li1 = tv_list_first(*(const list_T **)a1);
   const listitem_T *const li2 = tv_list_first(*(const list_T **)a2);
@@ -3057,6 +3043,7 @@ void f_charclass(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 /// Function given to ExpandGeneric() to obtain the possible arguments of the
 /// encoding options.
 char *get_encoding_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
+  FUNC_ATTR_PURE
 {
   if (idx >= (int)ARRAY_SIZE(enc_canon_table)) {
     return NULL;

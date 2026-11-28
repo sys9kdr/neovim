@@ -30,12 +30,11 @@
 #include "nvim/message.h"
 #include "nvim/msgpack_rpc/unpacker.h"
 #include "nvim/pos_defs.h"
+#include "nvim/runtime.h"
 #include "nvim/types_defs.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "api/private/api_metadata.generated.h"
-# include "api/private/helpers.c.generated.h"  // IWYU pragma: keep
-#endif
+#include "api/private/api_metadata.generated.h"
+#include "api/private/helpers.c.generated.h"  // IWYU pragma: keep
 
 /// Start block that may cause Vimscript exceptions while evaluating another code
 ///
@@ -123,13 +122,6 @@ void try_leave(const TryState *const tstate, Error *const err)
     discard_current_exception();
   }
 
-  assert(msg_list == &tstate->private_msg_list);
-  assert(*msg_list == NULL);
-  assert(current_exception == NULL);
-  assert(!got_int);
-  assert(!did_throw);
-  assert(!need_rethrow);
-  assert(!did_emsg);
   // Restore the exception context.
   msg_list = (msglist_T **)tstate->msg_list;
   current_exception = tstate->current_exception;
@@ -145,13 +137,13 @@ void try_leave(const TryState *const tstate, Error *const err)
 /// @param key The key
 /// @param[out] err Details of an error that may have occurred
 Object dict_get_value(dict_T *dict, String key, Arena *arena, Error *err)
+  FUNC_ATTR_NONNULL_ALL
 {
   dictitem_T *const di = tv_dict_find(dict, key.data, (ptrdiff_t)key.size);
 
-  if (di == NULL) {
-    api_set_error(err, kErrorTypeValidation, "Key not found: %s", key.data);
+  VALIDATE(di != NULL, "Key not found: %s", key.data, {
     return (Object)OBJECT_INIT;
-  }
+  });
 
   return vim_to_object(&di->di_tv, arena, true);
 }
@@ -238,7 +230,7 @@ Object dict_set_var(dict_T *dict, String key, Object value, bool del, bool retva
         rv = vim_to_object(&di->di_tv, arena, false);
       }
       bool type_error = false;
-      if (dict == &vimvardict
+      if (dict == get_vimvar_dict()
           && !before_set_vvar(key.data, di, &tv, true, watched, &type_error)) {
         tv_clear(&tv);
         if (type_error) {
@@ -277,9 +269,9 @@ buf_T *find_buffer_by_handle(Buffer buffer, Error *err)
 
   buf_T *rv = handle_get_buffer(buffer);
 
-  if (!rv) {
-    api_set_error(err, kErrorTypeValidation, "Invalid buffer id: %d", buffer);
-  }
+  VALIDATE_INT(rv, "buffer id", buffer, {
+    return NULL;
+  });
 
   return rv;
 }
@@ -292,9 +284,9 @@ win_T *find_window_by_handle(Window window, Error *err)
 
   win_T *rv = handle_get_window(window);
 
-  if (!rv) {
-    api_set_error(err, kErrorTypeValidation, "Invalid window id: %d", window);
-  }
+  VALIDATE_INT(rv, "window id", window, {
+    return NULL;
+  });
 
   return rv;
 }
@@ -307,9 +299,9 @@ tabpage_T *find_tab_by_handle(Tabpage tabpage, Error *err)
 
   tabpage_T *rv = handle_get_tabpage(tabpage);
 
-  if (!rv) {
-    api_set_error(err, kErrorTypeValidation, "Invalid tabpage id: %d", tabpage);
-  }
+  VALIDATE_INT(rv, "tabpage id", tabpage, {
+    return NULL;
+  });
 
   return rv;
 }
@@ -420,6 +412,9 @@ String ga_take_string(garray_T *ga)
 /// - Lines break at \n (NL/LF/line-feed).
 /// - NUL bytes are replaced with NL.
 /// - If the last byte is a linebreak an extra empty list item is added.
+/// - Empty input gives an empty array.
+///
+/// @see api_object_to_lines()
 ///
 /// @param input  Binary string
 /// @param crlf  Also break lines at CR and CRLF.
@@ -448,7 +443,7 @@ Array string_to_array(const String input, bool crlf, Arena *arena)
     // If line ends at end-of-buffer, add empty final item.
     // This is "readfile()-style", see also ":help channel-lines".
     if (i + 1 == input.size && (*end == NL || (crlf && *end == CAR))) {
-      kvi_push(ret, STRING_OBJ(STRING_INIT));
+      kvi_push(ret, STRING_OBJ(CBUF_TO_ARENA_STR(arena, "", 0)));
     }
   }
 
@@ -478,7 +473,7 @@ int64_t normalize_index(buf_T *buf, int64_t index, bool end_exclusive, bool *oob
 
 /// Returns a substring of a buffer line
 ///
-/// @param buf          Buffer handle
+/// @param buf          Buffer id
 /// @param lnum         Line number (1-based)
 /// @param start_col    Starting byte offset into line (0-based)
 /// @param end_col      Ending byte offset into line (0-based, exclusive)
@@ -488,10 +483,9 @@ String buf_get_text(buf_T *buf, int64_t lnum, int64_t start_col, int64_t end_col
 {
   String rv = STRING_INIT;
 
-  if (lnum >= MAXLNUM) {
-    api_set_error(err, kErrorTypeValidation, "Line index is too high");
+  VALIDATE_RANGE((lnum < MAXLNUM), "line index", {
     return rv;
-  }
+  });
 
   char *bufstr = ml_get_buf(buf, (linenr_T)lnum);
   colnr_T line_length = ml_get_buf_len(buf, (linenr_T)lnum);
@@ -550,6 +544,7 @@ Array arena_take_arraybuilder(Arena *arena, ArrayBuilder *arr)
 void api_free_object(Object value)
 {
   switch (value.type) {
+  case kObjectTypeUnset:
   case kObjectTypeNil:
   case kObjectTypeBoolean:
   case kObjectTypeInteger:
@@ -623,6 +618,7 @@ Object api_metadata(void)
       abort();
     }
     mem_for_metadata = arena_finish(&arena);
+    (void)mem_for_metadata;
   }
 
   return metadata;
@@ -669,6 +665,7 @@ Dict copy_dict(Dict dict, Arena *arena)
 Object copy_object(Object obj, Arena *arena)
 {
   switch (obj.type) {
+  case kObjectTypeUnset:
   case kObjectTypeBuffer:
   case kObjectTypeTabpage:
   case kObjectTypeWindow:
@@ -728,8 +725,55 @@ bool api_object_to_bool(Object obj, const char *what, bool nil_value, Error *err
   } else if (obj.type == kObjectTypeNil) {
     return nil_value;  // caller decides what NIL (missing retval in Lua) means
   } else {
-    api_set_error(err, kErrorTypeValidation, "%s is not a boolean", what);
+    VALIDATE_EXP(false, what, "boolean", NULL, {});
     return false;
+  }
+}
+
+/// Gets the lines of a `Union(String, ArrayOf(String))` param. Splits multiline String at NL; the
+/// items point into the String (not copied).
+///
+/// @see string_to_array()
+///
+/// @param what         Name used in error messages.
+/// @param disallow_nl  Raise an error if an Array item contains NL.
+/// @param binary       NL separates lines (|api-lines| binary mode): "a\n" => ["a", ""]. Else NL
+///                     ends a line, so a final NL is optional: "a\n", "a" => ["a"]. Either way "" => [].
+/// @param[out] lines   Returns the lines.
+/// @return false (and sets `err`) if `obj` is not String or Array of Strings.
+bool api_object_to_lines(Object obj, char *what, bool disallow_nl, bool binary, Array *lines,
+                         Arena *arena, Error *err)
+{
+  if (obj.type != kObjectTypeString) {
+    VALIDATE_EXP(obj.type == kObjectTypeArray, what, "String or Array", api_typename(obj.type), {
+      return false;
+    });
+    *lines = obj.data.array;
+    return check_string_array(*lines, what, disallow_nl, err);
+  }
+
+  String str = obj.data.string;
+  if (str.size == 0) {
+    *lines = (Array)ARRAY_DICT_INIT;
+    return true;
+  } else if (!binary && str.data[str.size - 1] == NL) {
+    str.size--;
+  }
+  char *p = str.data;
+  char *end = p + str.size;
+  // Count lines first to allocate the array once (memchr is cheap, a growable array is not).
+  size_t count = 1;
+  for (char *c = p; (c = memchr(c, NL, (size_t)(end - c))) != NULL; c++) {
+    count++;
+  }
+  *lines = arena_array(arena, count);
+  while (true) {
+    char *line_end = xmemscan(p, NL, (size_t)(end - p));
+    ADD_C(*lines, STRING_OBJ(((String){ .data = p, .size = (size_t)(line_end - p) })));
+    if (line_end == end) {
+      return true;
+    }
+    p = line_end + 1;
   }
 }
 
@@ -742,7 +786,7 @@ int object_to_hl_id(Object obj, const char *what, Error *err)
     int id = (int)obj.data.integer;
     return (1 <= id && id <= highlight_num_groups()) ? id : 0;
   } else {
-    api_set_error(err, kErrorTypeValidation, "Invalid hl_group: %s", what);
+    VALIDATE_S(false, "hl_group", what, {});
     return 0;
   }
 }
@@ -750,6 +794,8 @@ int object_to_hl_id(Object obj, const char *what, Error *err)
 char *api_typename(ObjectType t)
 {
   switch (t) {
+  case kObjectTypeUnset:
+    return "unset";
   case kObjectTypeNil:
     return "nil";
   case kObjectTypeBoolean:
@@ -776,14 +822,14 @@ char *api_typename(ObjectType t)
   UNREACHABLE;
 }
 
-HlMessage parse_hl_msg(Array chunks, bool is_err, Error *err)
+HlMessage parse_hl_msg(ArrayOf(Tuple(String, *HLGroupID)) chunks, bool is_err, Error *err)
 {
   HlMessage hl_msg = KV_INITIAL_VALUE;
   for (size_t i = 0; i < chunks.size; i++) {
     VALIDATE_T("chunk", kObjectTypeArray, chunks.items[i].type, {
       goto free_exit;
     });
-    Array chunk = chunks.items[i].data.array;
+    Tuple(String, *HLGroupID) chunk = chunks.items[i].data.array;
     VALIDATE((chunk.size > 0 && chunk.size <= 2 && chunk.items[0].type == kObjectTypeString),
              "%s", "Invalid chunk: expected Array with 1 or 2 Strings", {
       goto free_exit;
@@ -791,10 +837,10 @@ HlMessage parse_hl_msg(Array chunks, bool is_err, Error *err)
 
     String str = copy_string(chunk.items[0].data.string, NULL);
 
-    int hl_id = is_err ? HLF_E : 0;
-    if (chunk.size == 2) {
-      hl_id = object_to_hl_id(chunk.items[1], "text highlight", err);
-    }
+    int hl_id =
+      chunk.size == 2 ? object_to_hl_id(chunk.items[1], "text highlight", err)
+                      : is_err ? HLF_E
+                               : 0;
     kv_push(hl_msg, ((HlMessageChunk){ .text = str, .hl_id = hl_id }));
   }
 
@@ -810,7 +856,7 @@ bool api_dict_to_keydict(void *retval, FieldHashfn hashy, Dict dict, Error *err)
 {
   for (size_t i = 0; i < dict.size; i++) {
     String k = dict.items[i].key;
-    KeySetLink *field = hashy(k.data, k.size);
+    const KeySetLink *field = hashy(k.data, k.size);
     if (!field) {
       api_set_error(err, kErrorTypeValidation, "Invalid key: '%.*s'", (int)k.size, k.data);
       return false;
@@ -1018,14 +1064,12 @@ bool set_mark(buf_T *buf, String name, Integer line, Integer col, Error *err)
     col = 0;
     deleting = true;
   } else {
-    if (col > MAXCOL) {
-      api_set_error(err, kErrorTypeValidation, "Column value outside range");
+    VALIDATE_RANGE(!(col > MAXCOL), "column", {
       return res;
-    }
-    if (line < 1 || line > buf->b_ml.ml_line_count) {
-      api_set_error(err, kErrorTypeValidation, "Line value outside range");
+    });
+    VALIDATE_RANGE(!(line < 1 || line > buf->b_ml.ml_line_count), "line", {
       return res;
-    }
+    });
   }
   assert(INT32_MIN <= line && line <= INT32_MAX);
   pos_T pos = { (linenr_T)line, (int)col, 0 };
@@ -1056,32 +1100,26 @@ const char *get_default_stl_hl(win_T *wp, bool use_winbar, int stc_hl_id)
   }
 }
 
-int find_sid(uint64_t channel_id)
-{
-  switch (channel_id) {
-  case VIML_INTERNAL_CALL:
-  // TODO(autocmd): Figure out what this should be
-  // return SID_API_CLIENT;
-  case LUA_INTERNAL_CALL:
-    return SID_LUA;
-  default:
-    return SID_API_CLIENT;
-  }
-}
-
 /// Sets sctx for API calls.
 ///
-/// @param channel_id     api clients id. Used to determine if it's a internal
-///                       call or a rpc call.
-/// @return returns       previous value of current_sctx. To be used
-///                       to be used for restoring sctx to previous state.
+/// @param channel_id  api client id to determine if it's a internal or RPC call.
+///
+/// @return  previous value of current_sctx. To be used later for restoring sctx.
 sctx_T api_set_sctx(uint64_t channel_id)
 {
   sctx_T old_current_sctx = current_sctx;
+  // The script context is already properly set when calling an API from Vimscript.
   if (channel_id != VIML_INTERNAL_CALL) {
-    current_sctx.sc_sid =
-      channel_id == LUA_INTERNAL_CALL ? SID_LUA : SID_API_CLIENT;
     current_sctx.sc_lnum = 0;
+    if (channel_id == LUA_INTERNAL_CALL) {
+      // When the current script is a Lua script, don't override sc_sid.
+      if (!script_is_lua(current_sctx.sc_sid)) {
+        current_sctx.sc_sid = SID_LUA;
+      }
+    } else {
+      current_sctx.sc_sid = SID_API_CLIENT;
+      current_sctx.sc_chan = channel_id;
+    }
   }
   return old_current_sctx;
 }

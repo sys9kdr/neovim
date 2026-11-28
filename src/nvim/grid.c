@@ -36,9 +36,7 @@
 #include "nvim/ui.h"
 #include "nvim/ui_defs.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "grid.c.generated.h"
-#endif
+#include "grid.c.generated.h"
 
 // temporary buffer for rendering a single screenline, so it can be
 // compared with previous contents to calculate smallest delta.
@@ -64,13 +62,11 @@ static Set(glyph) glyph_cache = SET_INIT;
 ///
 /// If the default_grid is used, adjust window relative positions to global
 /// screen positions.
-void grid_adjust(ScreenGrid **grid, int *row_off, int *col_off)
+ScreenGrid *grid_adjust(GridView *grid, int *row_off, int *col_off)
 {
-  if ((*grid)->target) {
-    *row_off += (*grid)->row_offset;
-    *col_off += (*grid)->col_offset;
-    *grid = (*grid)->target;
-  }
+  *row_off += grid->row_offset;
+  *col_off += grid->col_offset;
+  return grid->target;
 }
 
 schar_T schar_from_str(const char *str)
@@ -175,6 +171,14 @@ size_t schar_get_adv(char **buf_out, schar_T sc)
   return len;
 }
 
+/// @return Screen cells of `sc`.
+int schar_cells(schar_T sc)
+{
+  char buf[MAX_SCHAR_SIZE];
+  schar_get(buf, sc);
+  return utf_ptr2cells(buf);
+}
+
 size_t schar_len(schar_T sc)
 {
   if (schar_high(sc)) {
@@ -184,24 +188,6 @@ size_t schar_len(schar_T sc)
   } else {
     return strnlen((char *)&sc, 4);
   }
-}
-
-int schar_cells(schar_T sc)
-{
-  // hot path
-#ifdef ORDER_BIG_ENDIAN
-  if (!(sc & 0x80FFFFFF)) {
-    return 1;
-  }
-#else
-  if (sc < 0x80) {
-    return 1;
-  }
-#endif
-
-  char sc_buf[MAX_SCHAR_SIZE];
-  schar_get(sc_buf, sc);
-  return utf_ptr2cells(sc_buf);
 }
 
 /// gets first raw UTF-8 byte of an schar
@@ -337,8 +323,6 @@ static bool grid_invalid_row(ScreenGrid *grid, int row)
 /// @param[out] attrp  set to the character's attribute (optional)
 schar_T grid_getchar(ScreenGrid *grid, int row, int col, int *attrp)
 {
-  grid_adjust(&grid, &row, &col);
-
   // safety check
   if (grid->chars == NULL || row >= grid->rows || col >= grid->cols) {
     return NUL;
@@ -358,6 +342,7 @@ static int grid_line_maxcol = 0;
 static int grid_line_first = INT_MAX;
 static int grid_line_last = 0;
 static int grid_line_clear_to = 0;
+static int grid_line_bg_attr = 0;
 static int grid_line_clear_attr = 0;
 static int grid_line_flags = 0;
 
@@ -365,11 +350,16 @@ static int grid_line_flags = 0;
 ///
 /// Must be matched with a grid_line_flush call before moving to
 /// another line.
-void grid_line_start(ScreenGrid *grid, int row)
+void grid_line_start(GridView *view, int row)
 {
   int col = 0;
+  ScreenGrid *grid = grid_adjust(view, &row, &col);
+  screengrid_line_start(grid, row, col);
+}
+
+void screengrid_line_start(ScreenGrid *grid, int row, int col)
+{
   grid_line_maxcol = grid->cols;
-  grid_adjust(&grid, &row, &col);
   assert(grid_line_grid == NULL);
   grid_line_row = row;
   grid_line_grid = grid;
@@ -378,12 +368,13 @@ void grid_line_start(ScreenGrid *grid, int row)
   grid_line_maxcol = MIN(grid_line_maxcol, grid->cols - grid_line_coloff);
   grid_line_last = 0;
   grid_line_clear_to = 0;
+  grid_line_bg_attr = 0;
   grid_line_clear_attr = 0;
   grid_line_flags = 0;
 
   assert((size_t)grid_line_maxcol <= linebuf_size);
 
-  if (full_screen && (rdb_flags & kOptRdbFlagInvalid)) {
+  if (rdb_flags & kOptRdbFlagInvalid) {
     assert(linebuf_char);
     // Current batch must not depend on previous contents of linebuf_char.
     // Set invalid values which will cause assertion failures later if they are used.
@@ -437,32 +428,24 @@ void grid_line_put_schar(int col, schar_T schar, int attr)
 /// @return number of grid cells used
 int grid_line_puts(int col, const char *text, int textlen, int attr)
 {
-  const char *ptr = text;
-  int len = textlen;
-
   assert(grid_line_grid);
+  int len = textlen >= 0 ? textlen : INT_MAX;
 
   int start_col = col;
 
   const int max_col = grid_line_maxcol;
-  while (col < max_col && (len < 0 || (int)(ptr - text) < len) && *ptr != NUL) {
+  StrCharInfo ci = utf_ptr2StrCharInfo_len(text, len);
+  while (col < max_col && len > 0 && *ci.ptr != NUL) {
+    ClusterInfo cli = utf_ClusterInfo_len(ci, &len);
     // check if this is the first byte of a multibyte
-    int mbyte_blen;
-    if (len >= 0) {
-      int maxlen = (int)((text + len) - ptr);
-      mbyte_blen = utfc_ptr2len_len(ptr, maxlen);
-      if (mbyte_blen > maxlen) {
-        mbyte_blen = 1;
-      }
-    } else {
-      mbyte_blen = utfc_ptr2len(ptr);
-    }
-    int firstc;
-    schar_T schar = utfc_ptrlen2schar(ptr, mbyte_blen, &firstc);
-    int mbyte_cells = utf_ptr2cells_len(ptr, mbyte_blen);
-    if (mbyte_cells > 2 || schar == 0) {
+    schar_T schar;
+    int mbyte_cells = cli.cells;
+    if (mbyte_cells > 2 || ci.chr.value < 0x20) {
+      // caller should have translated invalid bytes but barg out safely
       mbyte_cells = 1;
       schar = schar_from_char(0xFFFD);
+    } else {
+      schar = schar_from_cluster(ci, cli);
     }
 
     if (col + mbyte_cells > max_col) {
@@ -474,7 +457,7 @@ int grid_line_puts(int col, const char *text, int textlen, int attr)
 
     // When at the start of the text and overwriting the right half of a
     // two-cell character in the same grid, truncate that into a '>'.
-    if (ptr == text && col > grid_line_first && col < grid_line_last
+    if (ci.ptr == text && col > grid_line_first && col < grid_line_last
         && linebuf_char[col] == 0) {
       linebuf_char[col - 1] = schar_from_ascii('>');
     }
@@ -489,7 +472,7 @@ int grid_line_puts(int col, const char *text, int textlen, int attr)
     }
 
     col += mbyte_cells;
-    ptr += mbyte_blen;
+    ci = cli.next;
   }
 
   if (col > start_col) {
@@ -518,14 +501,17 @@ int grid_line_fill(int start_col, int end_col, schar_T sc, int attr)
   return end_col;
 }
 
-void grid_line_clear_end(int start_col, int end_col, int attr)
+/// @param bg_attr     applies to both the buffered line and the columns to clear
+/// @param clear_attr  applies only to the columns to clear
+void grid_line_clear_end(int start_col, int end_col, int bg_attr, int clear_attr)
 {
   if (grid_line_first > start_col) {
     grid_line_first = start_col;
     grid_line_last = start_col;
   }
   grid_line_clear_to = end_col;
-  grid_line_clear_attr = attr;
+  grid_line_bg_attr = bg_attr;
+  grid_line_clear_attr = clear_attr;
 }
 
 /// move the cursor to a position in a currently rendered line.
@@ -534,23 +520,23 @@ void grid_line_cursor_goto(int col)
   ui_grid_cursor_goto(grid_line_grid->handle, grid_line_row, col);
 }
 
-void grid_line_mirror(void)
+void grid_line_mirror(int width)
 {
   grid_line_clear_to = MAX(grid_line_last, grid_line_clear_to);
   if (grid_line_first >= grid_line_clear_to) {
     return;
   }
-  linebuf_mirror(&grid_line_first, &grid_line_last, &grid_line_clear_to, grid_line_maxcol);
+  linebuf_mirror(&grid_line_first, &grid_line_last, &grid_line_clear_to, width);
   grid_line_flags |= SLF_RIGHTLEFT;
 }
 
-void linebuf_mirror(int *firstp, int *lastp, int *clearp, int maxcol)
+void linebuf_mirror(int *firstp, int *lastp, int *clearp, int width)
 {
   int first = *firstp;
   int last = *lastp;
 
   size_t n = (size_t)(last - first);
-  int mirror = maxcol - 1;  // Mirrors are more fun than television.
+  int mirror = width - 1;  // Mirrors are more fun than television.
   schar_T *scratch_char = (schar_T *)linebuf_scratch;
   memcpy(scratch_char + first, linebuf_char + first, n * sizeof(schar_T));
   for (int col = first; col < last; col++) {
@@ -577,9 +563,9 @@ void linebuf_mirror(int *firstp, int *lastp, int *clearp, int maxcol)
     linebuf_vcol[mirror - col] = scratch_vcol[col];
   }
 
-  *firstp = maxcol - *clearp;
-  *clearp = maxcol - first;
-  *lastp = maxcol - last;
+  *firstp = width - *clearp;
+  *clearp = width - first;
+  *lastp = width - last;
 }
 
 /// End a group of grid_line_puts calls and send the screen buffer to the UI layer.
@@ -594,7 +580,8 @@ void grid_line_flush(void)
   }
 
   grid_put_linebuf(grid, grid_line_row, grid_line_coloff, grid_line_first, grid_line_last,
-                   grid_line_clear_to, grid_line_clear_attr, -1, grid_line_flags);
+                   grid_line_clear_to, grid_line_bg_attr, grid_line_clear_attr, -1,
+                   grid_line_flags);
 }
 
 /// flush grid line but only if on a valid row
@@ -613,7 +600,7 @@ void grid_line_flush_if_valid_row(void)
   grid_line_flush();
 }
 
-void grid_clear(ScreenGrid *grid, int start_row, int end_row, int start_col, int end_col, int attr)
+void grid_clear(GridView *grid, int start_row, int end_row, int start_col, int end_col, int attr)
 {
   for (int row = start_row; row < end_row; row++) {
     grid_line_start(grid, row);
@@ -622,7 +609,7 @@ void grid_clear(ScreenGrid *grid, int start_row, int end_row, int start_col, int
       grid_line_grid = NULL;  // TODO(bfredl): make callers behave instead
       return;
     }
-    grid_line_clear_end(start_col, end_col, attr);
+    grid_line_clear_end(start_col, end_col, attr, 0);
     grid_line_flush();
   }
 }
@@ -639,7 +626,6 @@ static int grid_char_needs_redraw(ScreenGrid *grid, int col, size_t off_to, int 
                || linebuf_attr[col] != grid->attrs[off_to]
                || (cols > 1 && linebuf_char[col + 1] == 0
                    && linebuf_char[col + 1] != grid->chars[off_to + 1]))
-              || exmode_active  // TODO(bfredl): what in the actual fuck
               || rdb_flags & kOptRdbFlagNodelta));
 }
 
@@ -649,6 +635,7 @@ static int grid_char_needs_redraw(ScreenGrid *grid, int col, size_t off_to, int 
 /// @param coloff  gives the first column on the grid for this line.
 /// @param endcol  gives the columns where valid characters are.
 /// @param clear_width  see SLF_RIGHTLEFT.
+/// @param clear_attr   combined with "bg_attr" for the columns to clear.
 /// @param flags  can have bits:
 /// - SLF_RIGHTLEFT  rightleft text, like a window with 'rightleft' option set:
 ///   - When false, clear columns "endcol" to "clear_width".
@@ -659,7 +646,7 @@ static int grid_char_needs_redraw(ScreenGrid *grid, int col, size_t off_to, int 
 ///   - When true, use an increasing sequence starting from "last_vcol + 1" for
 ///     grid->vcols[] of the columns to clear.
 void grid_put_linebuf(ScreenGrid *grid, int row, int coloff, int col, int endcol, int clear_width,
-                      int bg_attr, colnr_T last_vcol, int flags)
+                      int bg_attr, int clear_attr, colnr_T last_vcol, int flags)
 {
   bool redraw_next;                         // redraw_this for next character
   bool clear_next = false;
@@ -779,15 +766,16 @@ void grid_put_linebuf(ScreenGrid *grid, int row, int coloff, int col, int endcol
       grid->vcols[off] = (flags & SLF_INC_VCOL) ? ++last_vcol : last_vcol;
     }
   }
+  clear_attr = hl_combine_attr(bg_attr, clear_attr);
   // blank out the rest of the line
   // TODO(bfredl): we could cache winline widths
   for (col = clear_start; col < clear_width; col++) {
     size_t off = off_to + (size_t)col;
     if (grid->chars[off] != schar_from_ascii(' ')
-        || grid->attrs[off] != bg_attr
+        || grid->attrs[off] != clear_attr
         || rdb_flags & kOptRdbFlagNodelta) {
       grid->chars[off] = schar_from_ascii(' ');
-      grid->attrs[off] = bg_attr;
+      grid->attrs[off] = clear_attr;
       if (clear_dirty_start == -1) {
         clear_dirty_start = col;
       }
@@ -804,7 +792,7 @@ void grid_put_linebuf(ScreenGrid *grid, int row, int coloff, int col, int endcol
       start_dirty = clear_dirty_start;
     } else {
       ui_line(grid, row, invalid_row, coloff + clear_dirty_start, coloff + clear_dirty_start,
-              coloff + clear_end, bg_attr, flags & SLF_WRAP);
+              coloff + clear_end, clear_attr, flags & SLF_WRAP);
     }
     clear_end = end_dirty;
   } else {
@@ -821,7 +809,7 @@ void grid_put_linebuf(ScreenGrid *grid, int row, int coloff, int col, int endcol
   if (clear_end > start_dirty) {
     if (!grid->throttled) {
       ui_line(grid, row, invalid_row, coloff + start_dirty, coloff + end_dirty, coloff + clear_end,
-              bg_attr, flags & SLF_WRAP);
+              clear_attr, flags & SLF_WRAP);
     } else if (grid->dirty_col) {
       // TODO(bfredl): really get rid of the extra pseudo terminal in message.c
       // by using a linebuf_char copy for "throttled message line"
@@ -924,29 +912,27 @@ void grid_free_all_mem(void)
 /// resized grid.
 void win_grid_alloc(win_T *wp)
 {
-  ScreenGrid *grid = &wp->w_grid;
+  GridView *grid = &wp->w_grid;
   ScreenGrid *grid_allocated = &wp->w_grid_alloc;
 
-  int rows = wp->w_height_inner;
-  int cols = wp->w_width_inner;
   int total_rows = wp->w_height_outer;
   int total_cols = wp->w_width_outer;
 
   bool want_allocation = ui_has(kUIMultigrid) || wp->w_floating;
   bool has_allocation = (grid_allocated->chars != NULL);
 
-  if (grid->rows != rows) {
+  if (wp->w_view_height > wp->w_lines_size) {
     wp->w_lines_valid = 0;
     xfree(wp->w_lines);
-    wp->w_lines = xcalloc((size_t)rows + 1, sizeof(wline_T));
+    wp->w_lines = xcalloc((size_t)wp->w_view_height + 1, sizeof(wline_T));
+    wp->w_lines_size = wp->w_view_height;
   }
 
   bool was_resized = false;
   if (want_allocation && (!has_allocation
                           || grid_allocated->rows != total_rows
                           || grid_allocated->cols != total_cols)) {
-    grid_alloc(grid_allocated, total_rows, total_cols,
-               wp->w_grid_alloc.valid, false);
+    grid_alloc(grid_allocated, total_rows, total_cols, wp->w_grid_alloc.valid, false);
     grid_allocated->valid = true;
     if (wp->w_floating && wp->w_config.border) {
       wp->w_redr_border = true;
@@ -962,9 +948,6 @@ void win_grid_alloc(win_T *wp)
     grid_invalidate(grid_allocated);
     grid_allocated->valid = true;
   }
-
-  grid->rows = rows;
-  grid->cols = cols;
 
   if (want_allocation) {
     grid->target = grid_allocated;
@@ -1009,11 +992,6 @@ void grid_ins_lines(ScreenGrid *grid, int row, int line_count, int end, int col,
   int j;
   unsigned temp;
 
-  int row_off = 0;
-  grid_adjust(&grid, &row_off, &col);
-  row += row_off;
-  end += row_off;
-
   if (line_count <= 0) {
     return;
   }
@@ -1054,11 +1032,6 @@ void grid_del_lines(ScreenGrid *grid, int row, int line_count, int end, int col,
   int j;
   unsigned temp;
 
-  int row_off = 0;
-  grid_adjust(&grid, &row_off, &col);
-  row += row_off;
-  end += row_off;
-
   if (line_count <= 0) {
     return;
   }
@@ -1088,6 +1061,144 @@ void grid_del_lines(ScreenGrid *grid, int row, int line_count, int end, int col,
 
   if (!grid->throttled) {
     ui_call_grid_scroll(grid->handle, row, end, col, col + width, line_count, 0);
+  }
+}
+
+/// @param overflow Number of cells to skip.
+static void grid_draw_bordertext(VirtText vt, int col, int winbl, const int *hl_attr,
+                                 int win_hl_attr_normal, BorderTextType bt, int overflow)
+{
+  int default_attr = hl_attr[bt == kBorderTextTitle ? HLF_BTITLE : HLF_BFOOTER];
+  default_attr = hl_apply_winblend(winbl, default_attr);
+  default_attr = hl_combine_attr(win_hl_attr_normal, default_attr);
+
+  if (overflow > 0) {
+    grid_line_puts(1, "<", -1, default_attr);
+    col += 1;
+    overflow += 1;
+  }
+
+  for (size_t i = 0; i < kv_size(vt);) {
+    int attr = -1;
+    char *text = next_virt_text_chunk(vt, &i, &attr);
+    if (text == NULL) {
+      break;
+    }
+    // Skip characters from the beginning when title overflows available width.
+    if (overflow > 0) {
+      StrCharInfo ci = utf_ptr2StrCharInfo(text);
+      while (*ci.ptr != NUL && overflow > 0) {
+        ClusterInfo cli = utf_ClusterInfo(ci);
+        overflow -= cli.cells;
+        ci = cli.next;
+      }
+
+      text = (char *)ci.ptr;
+      if (*text == NUL) {
+        continue;  // skipped the entire chunk
+      }
+    }
+    if (attr == -1) {  // No highlight specified.
+      attr = default_attr;
+    } else {
+      attr = hl_apply_winblend(winbl, attr);
+      attr = hl_combine_attr(win_hl_attr_normal, attr);
+    }
+    col += grid_line_puts(col, text, -1, attr);
+  }
+}
+
+static int get_bordertext_col(int total_col, int text_width, AlignTextPos align)
+{
+  switch (align) {
+  case kAlignLeft:
+    return 1;
+  case kAlignCenter:
+    return MAX((total_col - text_width) / 2 + 1, 1);
+  case kAlignRight:
+    return MAX(total_col - text_width + 1, 1);
+  }
+  UNREACHABLE;
+}
+
+/// draw border on floating window grid
+void grid_draw_border(ScreenGrid *grid, WinConfig *config, int *adj, int winbl, int *hl_attr,
+                      int win_hl_attr_normal)
+{
+  int default_adj[4] = { 1, 1, 1, 1 };
+  if (adj == NULL) {
+    adj = default_adj;
+  }
+  schar_T chars[8];
+  int border_attrs[8];
+  if (!hl_attr) {
+    hl_attr = hl_attr_active;
+  }
+
+  for (int i = 0; i < 8; i++) {
+    chars[i] = schar_from_str(config->border_chars[i]);
+    border_attrs[i] = hl_combine_attr(win_hl_attr_normal, config->border_attr[i]);
+  }
+
+  int irow = grid->rows - adj[0] - adj[2];
+  int icol = grid->cols - adj[1] - adj[3];
+
+  if (adj[0]) {
+    screengrid_line_start(grid, 0, 0);
+    if (adj[3]) {
+      grid_line_put_schar(0, chars[0], border_attrs[0]);
+    }
+
+    for (int i = 0; i < icol; i++) {
+      grid_line_put_schar(i + adj[3], chars[1], border_attrs[1]);
+    }
+
+    if (config->title) {
+      int title_col = get_bordertext_col(icol, config->title_width, config->title_pos);
+      grid_draw_bordertext(config->title_chunks, title_col, winbl, hl_attr,
+                           win_hl_attr_normal, kBorderTextTitle,
+                           config->title_width - icol);
+    }
+    if (adj[1]) {
+      grid_line_put_schar(icol + adj[3], chars[2], border_attrs[2]);
+    }
+    grid_line_flush();
+  }
+
+  for (int i = 0; i < irow; i++) {
+    if (adj[3]) {
+      screengrid_line_start(grid, i + adj[0], 0);
+      grid_line_put_schar(0, chars[7], border_attrs[7]);
+      grid_line_flush();
+    }
+    if (adj[1]) {
+      int ic = (i == 0 && !adj[0] && chars[2]) ? 2 : 3;
+      screengrid_line_start(grid, i + adj[0], 0);
+      grid_line_put_schar(icol + adj[3], chars[ic], border_attrs[ic]);
+      grid_line_flush();
+    }
+  }
+
+  if (adj[2]) {
+    screengrid_line_start(grid, irow + adj[0], 0);
+    if (adj[3]) {
+      grid_line_put_schar(0, chars[6], border_attrs[6]);
+    }
+
+    for (int i = 0; i < icol; i++) {
+      int ic = (i == 0 && !adj[3] && chars[6]) ? 6 : 5;
+      grid_line_put_schar(i + adj[3], chars[ic], border_attrs[ic]);
+    }
+
+    if (config->footer) {
+      int footer_col = get_bordertext_col(icol, config->footer_width, config->footer_pos);
+      grid_draw_bordertext(config->footer_chunks, footer_col, winbl, hl_attr, win_hl_attr_normal,
+                           kBorderTextFooter, config->footer_width - icol);
+    }
+    if (adj[1]) {
+      grid_line_put_schar(icol + adj[3], chars[4], border_attrs[4]);
+    }
+    grid_line_flush();
   }
 }
 
@@ -1121,4 +1232,35 @@ schar_T schar_from_char(int c)
   }
   utf_char2bytes(c, (char *)&sc);
   return sc;
+}
+
+schar_T schar_from_cluster_impl(const char *buf, size_t len, bool first_compose)
+{
+  // A final NUL must fit in MAX_SCHAR_SIZE. An extra space if this would compose
+  // with the previous cell
+  size_t maxlen = MAX_SCHAR_SIZE - 1 - (first_compose ? 1 : 0);
+  if (len > maxlen) {
+    len = maxlen;
+    while ((buf[len] & 0xC0) != 0xC0) {  // find start byte
+      len--;
+    }
+  }
+
+  if (first_compose) {
+    char cbuf[MAX_SCHAR_SIZE];
+    cbuf[0] = ' ';
+    memcpy(cbuf + 1, buf, len);
+    return schar_from_buf(cbuf, len + 1);
+  } else {
+    return schar_from_buf(buf, len);
+  }
+}
+
+schar_T unittest_schar_from_cluster(const char *buf, int *firstc, int *cells)
+{
+  StrCharInfo ci = utf_ptr2StrCharInfo(buf);
+  ClusterInfo cli = utf_ClusterInfo(ci);
+  *firstc = ci.chr.value;
+  *cells = cli.cells;
+  return ci.chr.value >= 0 ? schar_from_cluster(ci, cli) : 0;
 }

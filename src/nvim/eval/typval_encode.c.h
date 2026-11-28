@@ -102,6 +102,7 @@
 ///
 /// @param  tv  Pointer to typval where value is stored. May not be NULL.
 /// @param  fun  Function name. May be NULL.
+/// @param  prefix  Prefix for converting to a string.
 
 /// @def TYPVAL_ENCODE_CONV_FUNC_BEFORE_ARGS
 /// @brief Macros used before starting to convert partial arguments
@@ -233,7 +234,8 @@
 ///
 /// After including this file it will define function
 /// `encode_vim_to_{TYPVAL_ENCODE_NAME}` with scope #TYPVAL_ENCODE_SCOPE and
-/// static functions `_typval_encode_{TYPVAL_ENCODE_NAME}_convert_one_value` and
+/// static functions `_typval_encode_{TYPVAL_ENCODE_NAME}_convert_all`,
+/// `_typval_encode_{TYPVAL_ENCODE_NAME}_convert_one_value` and
 /// `_typval_encode_{TYPVAL_ENCODE_NAME}_check_self_reference`.
 
 /// @def TYPVAL_ENCODE_FIRST_ARG_TYPE
@@ -255,6 +257,7 @@
 #include "nvim/eval/encode.h"
 #include "nvim/eval/typval.h"
 #include "nvim/eval/typval_encode.h"
+#include "nvim/eval/vars.h"
 #include "nvim/func_attr.h"
 
 /// Dummy variable used because some macros need lvalue
@@ -265,8 +268,8 @@ const dict_T *const TYPVAL_ENCODE_NODICT_VAR = NULL;
 
 static inline int TYPVAL_ENCODE_CHECK_SELF_REFERENCE(
                                                       TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME,
-                                                      void *const val, int *const val_copyID,
-                                                      const MPConvStack *const mpstack, const int copyID,
+                                                      void *const val, int64_t *const val_copyID,
+                                                      const MPConvStack *const mpstack, const int64_t copyID,
                                                       const MPConvStackValType conv_type,
                                                       const char *const objname)
   REAL_FATTR_NONNULL_ARG(2, 3, 4, 7) REAL_FATTR_WARN_UNUSED_RESULT
@@ -287,8 +290,8 @@ static inline int TYPVAL_ENCODE_CHECK_SELF_REFERENCE(
 ///
 /// @return NOTDONE in case of success, what to return in case of failure.
 static inline int TYPVAL_ENCODE_CHECK_SELF_REFERENCE(
-                                                     TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, void *const val, int *const val_copyID,
-                                                     const MPConvStack *const mpstack, const int copyID, const MPConvStackValType conv_type,
+                                                     TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, void *const val, int64_t *const val_copyID,
+                                                     const MPConvStack *const mpstack, const int64_t copyID, const MPConvStackValType conv_type,
                                                      const char *const objname)
 {
   if (*val_copyID == copyID) {
@@ -301,10 +304,10 @@ static inline int TYPVAL_ENCODE_CHECK_SELF_REFERENCE(
 
 static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
                                             TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME,
-                                            MPConvStack *const mpstack, MPConvStackVal *const cur_mpsv,
-                                            typval_T *const tv, const int copyID,
-                                            const char *const objname)
-  REAL_FATTR_NONNULL_ARG(2, 4, 6) REAL_FATTR_WARN_UNUSED_RESULT;
+                                            MPConvStack *const mpstack, char **const strbuf,
+                                            MPConvStackVal *const cur_mpsv, typval_T *const tv,
+                                            const int64_t copyID, const char *const objname)
+  REAL_FATTR_NONNULL_ARG(2, 3, 5, 7) REAL_FATTR_WARN_UNUSED_RESULT;
 
 /// Convert single value
 ///
@@ -317,6 +320,7 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
 /// @param  mpstack  Stack with values to convert. Values which are not
 ///                  converted completely by this function (i.e.
 ///                  non-scalars) are pushed here.
+/// @param  strbuf  Holds the string of a special dictionary while it is converted.
 /// @param  cur_mpsv  Currently converted value from stack.
 /// @param  tv  Converted value.
 /// @param[in]  copyID  CopyID.
@@ -325,7 +329,8 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
 /// @return OK in case of success, FAIL in case of failure.
 static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
                                            TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, MPConvStack *const mpstack,
-                                           MPConvStackVal *const cur_mpsv, typval_T *const tv, const int copyID, const char *const objname)
+                                           char **const strbuf, MPConvStackVal *const cur_mpsv, typval_T *const tv, const int64_t copyID,
+                                           const char *const objname)
 {
   TYPVAL_ENCODE_CHECK_BEFORE;
   switch (tv->v_type) {
@@ -343,15 +348,19 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
                             tv_blob_len(tv->vval.v_blob));
     break;
   case VAR_FUNC:
-    TYPVAL_ENCODE_CONV_FUNC_START(tv, tv->vval.v_string);
+    TYPVAL_ENCODE_CONV_FUNC_START(tv, tv->vval.v_string, "");
     TYPVAL_ENCODE_CONV_FUNC_BEFORE_ARGS(tv, 0);
     TYPVAL_ENCODE_CONV_FUNC_BEFORE_SELF(tv, -1);
     TYPVAL_ENCODE_CONV_FUNC_END(tv);
     break;
   case VAR_PARTIAL: {
     partial_T *const pt = tv->vval.v_partial;
-    (void)pt;
-    TYPVAL_ENCODE_CONV_FUNC_START(tv, (pt == NULL ? NULL : partial_name(pt)));
+    char *const fun = pt == NULL ? NULL : partial_name(pt);
+    // When using uf_name prepend "g:" for a global function.
+    const char *const prefix = fun != NULL && pt != NULL && pt->pt_name == NULL
+                               && ASCII_ISUPPER(fun[0]) ? "g:" : "";
+    (void)prefix;
+    TYPVAL_ENCODE_CONV_FUNC_START(tv, fun, prefix);
     kvi_push(*mpstack, ((MPConvStackVal) {
         .type = kMPConvPartial,
         .tv = tv,
@@ -370,7 +379,7 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
       TYPVAL_ENCODE_CONV_EMPTY_LIST(tv);
       break;
     }
-    const int saved_copyID = tv_list_copyid(tv->vval.v_list);
+    const int64_t saved_copyID = tv_list_copyid(tv->vval.v_list);
     TYPVAL_ENCODE_DO_CHECK_SELF_REFERENCE(tv->vval.v_list, lv_copyID, copyID,
                                           kMPConvList);
     TYPVAL_ENCODE_CONV_LIST_START(tv, tv_list_len(tv->vval.v_list));
@@ -414,11 +423,9 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
     const dictitem_T *val_di;
     if (TYPVAL_ENCODE_ALLOW_SPECIALS
         && tv->vval.v_dict->dv_hashtab.ht_used == 2
-        && (type_di = tv_dict_find((dict_T *)tv->vval.v_dict,
-                                   S_LEN("_TYPE"))) != NULL
+        && (type_di = tv_dict_find(tv->vval.v_dict, S_LEN("_TYPE"))) != NULL
         && type_di->di_tv.v_type == VAR_LIST
-        && (val_di = tv_dict_find((dict_T *)tv->vval.v_dict,
-                                  S_LEN("_VAL"))) != NULL) {
+        && (val_di = tv_dict_find(tv->vval.v_dict, S_LEN("_VAL"))) != NULL) {
       size_t i;
       for (i = 0; i < ARRAY_SIZE(eval_msgpack_type_lists); i++) {
         if (type_di->di_tv.vval.v_list == eval_msgpack_type_lists[i]) {
@@ -484,8 +491,8 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
           goto _convert_one_value_regular_dict;
         }
 
-        const uint64_t number = ((uint64_t)(((uint64_t)highest_bits) << 62)
-                                 | (uint64_t)(((uint64_t)high_bits) << 31)
+        const uint64_t number = ((((uint64_t)highest_bits) << 62)
+                                 | (((uint64_t)high_bits) << 31)
                                  | (uint64_t)low_bits);
         if (sign > 0) {
           TYPVAL_ENCODE_CONV_UNSIGNED_NUMBER(tv, number);
@@ -505,20 +512,19 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
           goto _convert_one_value_regular_dict;
         }
         size_t len;
-        char *buf;
         if (!encode_vim_list_to_buf(val_di->di_tv.vval.v_list, &len,
-                                    &buf)) {
+                                    strbuf)) {
           goto _convert_one_value_regular_dict;
         }
-        TYPVAL_ENCODE_CONV_STR_STRING(tv, buf, len);
-        xfree(buf);
+        TYPVAL_ENCODE_CONV_STR_STRING(tv, *strbuf, len);
+        XFREE_CLEAR(*strbuf);
         break;
       }
       case kMPArray: {
         if (val_di->di_tv.v_type != VAR_LIST) {
           goto _convert_one_value_regular_dict;
         }
-        const int saved_copyID = tv_list_copyid(val_di->di_tv.vval.v_list);
+        const int64_t saved_copyID = tv_list_copyid(val_di->di_tv.vval.v_list);
         TYPVAL_ENCODE_DO_CHECK_SELF_REFERENCE(val_di->di_tv.vval.v_list,
                                               lv_copyID, copyID,
                                               kMPConvList);
@@ -552,7 +558,7 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
                 goto _convert_one_value_regular_dict;
               }
             });
-        const int saved_copyID = tv_list_copyid(val_di->di_tv.vval.v_list);
+        const int64_t saved_copyID = tv_list_copyid(val_di->di_tv.vval.v_list);
         TYPVAL_ENCODE_DO_CHECK_SELF_REFERENCE(val_list, lv_copyID, copyID,
                                               kMPConvPairs);
         TYPVAL_ENCODE_CONV_DICT_START(tv, TYPVAL_ENCODE_NODICT_VAR,
@@ -586,21 +592,20 @@ static int TYPVAL_ENCODE_CONVERT_ONE_VALUE(
           goto _convert_one_value_regular_dict;
         }
         size_t len;
-        char *buf;
         if (!(
               encode_vim_list_to_buf(TV_LIST_ITEM_TV(tv_list_last(val_list))->vval.v_list, &len,
-                                     &buf))) {
+                                     strbuf))) {
           goto _convert_one_value_regular_dict;
         }
-        TYPVAL_ENCODE_CONV_EXT_STRING(tv, buf, len, type);
-        xfree(buf);
+        TYPVAL_ENCODE_CONV_EXT_STRING(tv, *strbuf, len, type);
+        XFREE_CLEAR(*strbuf);
         break;
       }
       }
       break;
     }
 _convert_one_value_regular_dict: {}
-    const int saved_copyID = tv->vval.v_dict->dv_copyID;
+    const int64_t saved_copyID = tv->vval.v_dict->dv_copyID;
     TYPVAL_ENCODE_DO_CHECK_SELF_REFERENCE(tv->vval.v_dict, dv_copyID, copyID,
                                           kMPConvDict);
     TYPVAL_ENCODE_CONV_DICT_START(tv, tv->vval.v_dict,
@@ -627,49 +632,52 @@ _convert_one_value_regular_dict: {}
     internal_error(STR(TYPVAL_ENCODE_CONVERT_ONE_VALUE) "()");
     return FAIL;
   }
+  goto typval_encode_stop_converting_one_item;  // Prevent “unused label” warnings.
 typval_encode_stop_converting_one_item:
   return OK;
-  // Prevent “unused label” warnings.
-  goto typval_encode_stop_converting_one_item;
 }
 
-TYPVAL_ENCODE_SCOPE int TYPVAL_ENCODE_ENCODE(
-                                              TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME,
-                                              typval_T *const tv, const char *const objname)
-  REAL_FATTR_NONNULL_ARG(2, 3) REAL_FATTR_WARN_UNUSED_RESULT;
+static int TYPVAL_ENCODE_CONVERT_ALL(
+                                      TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME,
+                                      MPConvStack *const mpstack, char **const strbuf,
+                                      typval_T *const top_tv, const char *const objname)
+  REAL_FATTR_NONNULL_ARG(2, 3, 4, 5) REAL_FATTR_WARN_UNUSED_RESULT;
 
-/// Convert the whole typval
+/// Convert the whole typval, see #TYPVAL_ENCODE_ENCODE
 ///
 /// @param  TYPVAL_ENCODE_FIRST_ARG_NAME  First argument, defined by the
 ///                                       includer. Only meaningful to macros
 ///                                       defined by the includer.
+/// @param  mpstack  Stack with values to convert.
+/// @param  strbuf  See #TYPVAL_ENCODE_CONVERT_ONE_VALUE.
 /// @param  top_tv  Converted value.
 /// @param[in]  objname  Object name, used for error reporting.
 ///
 /// @return OK in case of success, FAIL in case of failure.
-TYPVAL_ENCODE_SCOPE int TYPVAL_ENCODE_ENCODE(
-                                             TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, typval_T *const top_tv,
-                                             const char *const objname)
+static int TYPVAL_ENCODE_CONVERT_ALL(
+                                     TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, MPConvStack *const mpstack,
+                                     char **const strbuf, typval_T *const top_tv, const char *const objname)
 {
-  const int copyID = get_copyID();
-  MPConvStack mpstack;
-  kvi_init(mpstack);
-  if (TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, &mpstack,
+  // Only containers are traversed. Scalars don't need a copyID. #42231
+  const int64_t copyID = (top_tv->v_type == VAR_LIST || top_tv->v_type == VAR_DICT
+                          || top_tv->v_type == VAR_PARTIAL) ? get_copyID() : 0;
+  if (TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, mpstack, strbuf,
                                       NULL,
                                       top_tv, copyID, objname)
       == FAIL) {
     goto encode_vim_to__error_ret;
   }
+  goto typval_encode_stop_converting_one_item;  // Prevent “unused label” warnings.
 /// Label common for this and convert_one_value functions, used for escaping
 /// from macros like TYPVAL_ENCODE_CONV_DICT_START.
 typval_encode_stop_converting_one_item:
-  while (kv_size(mpstack)) {
-    MPConvStackVal *cur_mpsv = &kv_last(mpstack);
+  while (kv_size(*mpstack)) {
+    MPConvStackVal *cur_mpsv = &kv_last(*mpstack);
     typval_T *tv = NULL;
     switch (cur_mpsv->type) {
     case kMPConvDict: {
       if (!cur_mpsv->data.d.todo) {
-        (void)kv_pop(mpstack);
+        (void)kv_pop(*mpstack);
         cur_mpsv->data.d.dict->dv_copyID = cur_mpsv->saved_copyID;
         TYPVAL_ENCODE_CONV_DICT_END(cur_mpsv->tv, *cur_mpsv->data.d.dictp);
         continue;
@@ -693,7 +701,7 @@ typval_encode_stop_converting_one_item:
     }
     case kMPConvList:
       if (cur_mpsv->data.l.li == NULL) {
-        (void)kv_pop(mpstack);
+        (void)kv_pop(*mpstack);
         tv_list_set_copyid(cur_mpsv->data.l.list, cur_mpsv->saved_copyID);
         TYPVAL_ENCODE_CONV_LIST_END(cur_mpsv->tv);
         continue;
@@ -707,7 +715,7 @@ typval_encode_stop_converting_one_item:
       break;
     case kMPConvPairs: {
       if (cur_mpsv->data.l.li == NULL) {
-        (void)kv_pop(mpstack);
+        (void)kv_pop(*mpstack);
         tv_list_set_copyid(cur_mpsv->data.l.list, cur_mpsv->saved_copyID);
         TYPVAL_ENCODE_CONV_DICT_END(cur_mpsv->tv, TYPVAL_ENCODE_NODICT_VAR);
         continue;
@@ -720,7 +728,7 @@ typval_encode_stop_converting_one_item:
       TYPVAL_ENCODE_SPECIAL_DICT_KEY_CHECK(encode_vim_to__error_ret,
                                            *TV_LIST_ITEM_TV(tv_list_first(kv_pair)));
       if (
-          TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, &mpstack, cur_mpsv,
+          TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, mpstack, strbuf, cur_mpsv,
                                           TV_LIST_ITEM_TV(tv_list_first(kv_pair)), copyID, objname)
           == FAIL) {
         goto encode_vim_to__error_ret;
@@ -743,7 +751,7 @@ typval_encode_stop_converting_one_item:
         cur_mpsv->data.p.stage = kMPConvPartialSelf;
         if (pt != NULL && pt->pt_argc > 0) {
           TYPVAL_ENCODE_CONV_LIST_START(NULL, pt->pt_argc);
-          kvi_push(mpstack, ((MPConvStackVal) {
+          kvi_push(*mpstack, ((MPConvStackVal) {
               .type = kMPConvPartialList,
               .tv = NULL,
               .saved_copyID = copyID - 1,
@@ -766,10 +774,10 @@ typval_encode_stop_converting_one_item:
             TYPVAL_ENCODE_CONV_EMPTY_DICT(NULL, pt->pt_dict);
             continue;
           }
-          const int saved_copyID = dict->dv_copyID;
+          const int64_t saved_copyID = dict->dv_copyID;
           const int te_csr_ret = TYPVAL_ENCODE_CHECK_SELF_REFERENCE(TYPVAL_ENCODE_FIRST_ARG_NAME,
                                                                     dict, &dict->dv_copyID,
-                                                                    &mpstack, copyID, kMPConvDict,
+                                                                    mpstack, copyID, kMPConvDict,
                                                                     objname);
           if (te_csr_ret != NOTDONE) {
             if (te_csr_ret == FAIL) {
@@ -781,7 +789,7 @@ typval_encode_stop_converting_one_item:
           TYPVAL_ENCODE_CONV_DICT_START(NULL, pt->pt_dict,
                                         dict->dv_hashtab.ht_used);
           assert(saved_copyID != copyID && saved_copyID != copyID - 1);
-          kvi_push(mpstack, ((MPConvStackVal) {
+          kvi_push(*mpstack, ((MPConvStackVal) {
                 .type = kMPConvDict,
                 .tv = NULL,
                 .saved_copyID = saved_copyID,
@@ -795,7 +803,7 @@ typval_encode_stop_converting_one_item:
                 },
           }));
           TYPVAL_ENCODE_CONV_REAL_DICT_AFTER_START(NULL, pt->pt_dict,
-                                                   kv_last(mpstack));
+                                                   kv_last(*mpstack));
         } else {
           TYPVAL_ENCODE_CONV_FUNC_BEFORE_SELF(tv, -1);
         }
@@ -803,14 +811,14 @@ typval_encode_stop_converting_one_item:
       }
       case kMPConvPartialEnd:
         TYPVAL_ENCODE_CONV_FUNC_END(tv);
-        (void)kv_pop(mpstack);
+        (void)kv_pop(*mpstack);
         break;
       }
       continue;
     }
     case kMPConvPartialList:
       if (!cur_mpsv->data.a.todo) {
-        (void)kv_pop(mpstack);
+        (void)kv_pop(*mpstack);
         TYPVAL_ENCODE_CONV_LIST_END(NULL);
         continue;
       } else if (cur_mpsv->data.a.argv != cur_mpsv->data.a.arg) {
@@ -821,17 +829,45 @@ typval_encode_stop_converting_one_item:
       break;
     }
     assert(tv != NULL);
-    if (TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, &mpstack,
+    if (TYPVAL_ENCODE_CONVERT_ONE_VALUE(TYPVAL_ENCODE_FIRST_ARG_NAME, mpstack, strbuf,
                                         cur_mpsv, tv, copyID, objname)
         == FAIL) {
       goto encode_vim_to__error_ret;
     }
   }
-  kvi_destroy(mpstack);
   return OK;
 encode_vim_to__error_ret:
-  kvi_destroy(mpstack);
   return FAIL;
-  // Prevent “unused label” warnings.
-  goto typval_encode_stop_converting_one_item;
+}
+
+TYPVAL_ENCODE_SCOPE int TYPVAL_ENCODE_ENCODE(
+                                              TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME,
+                                              typval_T *const tv, const char *const objname)
+  REAL_FATTR_NONNULL_ARG(2, 3) REAL_FATTR_WARN_UNUSED_RESULT;
+
+/// Convert the whole typval
+///
+/// Owns the conversion state (`mpstack`, `strbuf`), so that macros may return on failure.
+///
+/// @param  TYPVAL_ENCODE_FIRST_ARG_NAME  First argument, defined by the
+///                                       includer. Only meaningful to macros
+///                                       defined by the includer.
+/// @param  top_tv  Converted value.
+/// @param[in]  objname  Object name, used for error reporting.
+///
+/// @return OK in case of success, FAIL in case of failure.
+TYPVAL_ENCODE_SCOPE int TYPVAL_ENCODE_ENCODE(
+                                             TYPVAL_ENCODE_FIRST_ARG_TYPE TYPVAL_ENCODE_FIRST_ARG_NAME, typval_T *const top_tv,
+                                             const char *const objname)
+{
+  MPConvStack mpstack;
+  kvi_init(mpstack);
+  char *strbuf = NULL;
+  const int ret = TYPVAL_ENCODE_CONVERT_ALL(TYPVAL_ENCODE_FIRST_ARG_NAME, &mpstack, &strbuf,
+                                            top_tv, objname);
+  kvi_destroy(mpstack);
+  if (strbuf != NULL) {  // A macro returned while converting a special string.
+    xfree(strbuf);
+  }
+  return ret;
 }

@@ -15,8 +15,8 @@
 // actual Decor* data is in decoration_defs.h
 
 /// Keep in sync with VirtTextPos in decoration_defs.h
-EXTERN const char *const virt_text_pos_str[]
-INIT( = { "eol", "overlay", "win_col", "right_align", "inline" });
+EXTERN const char *const virt_text_pos_str[] INIT( = { "eol", "eol_right_align", "inline",
+                                                       "overlay", "right_align", "win_col" });
 
 /// Keep in sync with HlMode in decoration_defs.h
 EXTERN const char *const hl_mode_str[] INIT( = { "", "replace", "combine", "blend" });
@@ -37,7 +37,7 @@ typedef struct {
   int end_row;
   int end_col;
   int ordering;  ///< range insertion order
-  DecorPriority priority;
+  DecorPriorityInternal priority_internal;
   bool owned;  ///< ephemeral decoration, free memory immediately
   DecorRangeKind kind;
   // next pointers MUST NOT be used, these are separate ranges
@@ -85,18 +85,21 @@ typedef struct {
   win_T *win;
   int top_row;
   int row;
-  int col_until;
+  int col_last;
   int current;
+  int current_hl_eol;  ///< "current" limited to ranges with "hl_eol"
   int eol_col;
 
   int conceal;
   schar_T conceal_char;
   int conceal_attr;
+  int conceal_slot_i;  ///< Slot index of the effective extmark-conceal range, or -1.
 
   TriState spell;
 
   bool running_decor_provider;
   bool itr_valid;
+  bool conceal_only;  ///< Measurement state: omit non-conceal and virtual-position ranges.
 } DecorState;
 
 EXTERN DecorState decor_state INIT( = { 0 });
@@ -104,16 +107,15 @@ EXTERN DecorState decor_state INIT( = { 0 });
 // associated with a buffer can be freed when the buffer is unloaded.
 EXTERN kvec_t(DecorSignHighlight) decor_items INIT( = KV_INITIAL_VALUE);
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "decoration.h.generated.h"
-# include "decoration.h.inline.generated.h"
-#endif
+#include "decoration.h.generated.h"
+#include "decoration.h.inline.generated.h"
 
-static inline int decor_redraw_col(win_T *wp, int col, int win_col, bool hidden, DecorState *state)
+static inline int decor_redraw_col(win_T *wp, int col, int win_col, bool hidden, DecorState *state,
+                                   int max_col_last)
   FUNC_ATTR_ALWAYS_INLINE
 {
-  if (col <= state->col_until) {
+  if (col <= state->col_last) {
     return state->current;
   }
-  return decor_redraw_col_impl(wp, col, win_col, hidden, state);
+  return decor_redraw_col_impl(wp, col, win_col, hidden, state, max_col_last);
 }

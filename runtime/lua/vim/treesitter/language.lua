@@ -2,9 +2,10 @@ local api = vim.api
 
 local M = {}
 
----@type table<string,string>
+---@type table<string,string?>
 local ft_to_lang = {
   help = 'vimdoc',
+  checkhealth = 'vimdoc',
 }
 
 --- Returns the filetypes for which a parser named {lang} is used.
@@ -40,11 +41,15 @@ function M.get_lang(filetype)
     return ft_to_lang[filetype]
   end
   -- for subfiletypes like html.glimmer use only "main" filetype
-  filetype = vim.split(filetype, '.', { plain = true })[1]
+  filetype = assert(vim.split(filetype, '.', { plain = true })[1])
   return ft_to_lang[filetype] or filetype
 end
 
 ---@deprecated
+---@param lang string
+---@param path? string
+---@param silent? boolean
+---@param symbol_name? string
 function M.require_language(lang, path, silent, symbol_name)
   vim.deprecate(
     'vim.treesitter.language.require_language()',
@@ -130,11 +135,12 @@ function M.add(lang, opts)
     if #paths == 0 then
       return nil, string.format('No parser for language "%s"', lang)
     end
-    path = paths[1]
+    path = assert(paths[1])
   end
 
-  return loadparser(path, lang, symbol_name) or nil,
-    string.format('Cannot load parser %s for language "%s"', path, lang)
+  local res = loadparser(path, lang, symbol_name)
+  return res,
+    res == nil and string.format('Cannot load parser %s for language "%s"', path, lang) or nil
 end
 
 --- @param x string|string[]
@@ -166,18 +172,33 @@ end
 
 --- Inspects the provided language.
 ---
---- Inspecting provides some useful information on the language like node and field names, ABI
---- version, and whether the language came from a WASM module.
+--- Inspecting provides some useful information on the language like ABI version, parser state count
+--- (a measure of parser complexity), node and field names, and whether the language came from a
+--- WASM module.
 ---
 --- Node names are returned in a table mapping each node name to a `boolean` indicating whether or
 --- not the node is named (i.e., not anonymous). Anonymous nodes are surrounded with double quotes
 --- (`"`).
 ---
+--- For ABI 15 parsers, also show parser metadata (major, minor, patch version) and a table of
+--- supertypes with their respective subtypes.
+---
 ---@param lang string Language
----@return table
+---@return TSLangInfo
 function M.inspect(lang)
   M.add(lang)
   return vim._ts_inspect_language(lang)
+end
+
+--- Returns available treesitter languages.
+function M._complete()
+  local parsers = api.nvim_get_runtime_file('parser/*', true)
+  local parser_names_set = {} ---@type table<string, boolean>
+  for _, parser in ipairs(parsers) do
+    local parser_name = vim.fn.fnamemodify(parser, ':t:r')
+    parser_names_set[parser_name] = true
+  end
+  return vim.tbl_keys(parser_names_set)
 end
 
 return M

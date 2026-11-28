@@ -23,10 +23,10 @@
 #include "nvim/fileio.h"
 #include "nvim/garray.h"
 #include "nvim/garray_defs.h"
-#include "nvim/getchar.h"
-#include "nvim/getchar_defs.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
+#include "nvim/input.h"
+#include "nvim/input_defs.h"
 #include "nvim/keycodes.h"
 #include "nvim/macros_defs.h"
 #include "nvim/memory.h"
@@ -61,9 +61,7 @@ struct debuggy {
   int dbg_level;                ///< stored nested level for expr
 };
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "debugger.c.generated.h"
-#endif
+#include "debugger.c.generated.h"
 
 /// Debug mode. Repeatedly get Ex commands, until told to continue normal
 /// execution.
@@ -110,13 +108,11 @@ void do_debug(char *cmd)
   }
   if (debug_oldval != NULL) {
     smsg(0, _("Oldval = \"%s\""), debug_oldval);
-    xfree(debug_oldval);
-    debug_oldval = NULL;
+    XFREE_CLEAR(debug_oldval);
   }
   if (debug_newval != NULL) {
     smsg(0, _("Newval = \"%s\""), debug_newval);
-    xfree(debug_newval);
-    debug_newval = NULL;
+    XFREE_CLEAR(debug_newval);
   }
   char *sname = estack_sfile(ESTACK_NONE);
   if (sname != NULL) {
@@ -483,7 +479,6 @@ static garray_T dbg_breakp = { 0, 0, sizeof(struct debuggy), 4, NULL };
 #define BREAKP(idx)             (((struct debuggy *)dbg_breakp.ga_data)[idx])
 #define DEBUGGY(gap, idx)       (((struct debuggy *)(gap)->ga_data)[idx])
 static int last_breakp = 0;     // nr of last defined breakpoint
-static bool has_expr_breakpoint = false;
 
 // Profiling uses file and func names similar to breakpoints.
 static garray_T prof_ga = { 0, 0, sizeof(struct debuggy), 4, NULL };
@@ -628,9 +623,6 @@ void ex_breakadd(exarg_T *eap)
     // DBG_EXPR
     DEBUGGY(gap, gap->ga_len++).dbg_nr = ++last_breakp;
     debug_tick++;
-    if (gap == &dbg_breakp) {
-      has_expr_breakpoint = true;
-    }
   }
 }
 
@@ -641,17 +633,6 @@ void ex_debuggreedy(exarg_T *eap)
     debug_greedy = true;
   } else {
     debug_greedy = false;
-  }
-}
-
-static void update_has_expr_breakpoint(void)
-{
-  has_expr_breakpoint = false;
-  for (int i = 0; i < dbg_breakp.ga_len; i++) {
-    if (BREAKP(i).dbg_type == DBG_EXPR) {
-      has_expr_breakpoint = true;
-      break;
-    }
   }
 }
 
@@ -728,9 +709,6 @@ void ex_breakdel(exarg_T *eap)
   // If all breakpoints were removed clear the array.
   if (GA_EMPTY(gap)) {
     ga_clear(gap);
-  }
-  if (gap == &dbg_breakp) {
-    update_has_expr_breakpoint();
   }
 }
 
@@ -832,17 +810,21 @@ static linenr_T debuggy_find(bool file, char *fname, linenr_T after, garray_T *g
       typval_T *const tv = eval_expr_no_emsg(bp);
       if (tv != NULL) {
         if (bp->dbg_val == NULL) {
+          xfree(debug_oldval);
           debug_oldval = typval_tostring(NULL, true);
           bp->dbg_val = tv;
+          xfree(debug_newval);
           debug_newval = typval_tostring(bp->dbg_val, true);
           line = true;
         } else {
           if (typval_compare(tv, bp->dbg_val, EXPR_IS, false) == OK
               && tv->vval.v_number == false) {
             line = true;
+            xfree(debug_oldval);
             debug_oldval = typval_tostring(bp->dbg_val, true);
             // Need to evaluate again, typval_compare() overwrites "tv".
             typval_T *const v = eval_expr_no_emsg(bp);
+            xfree(debug_newval);
             debug_newval = typval_tostring(v, true);
             tv_free(bp->dbg_val);
             bp->dbg_val = v;
@@ -850,7 +832,9 @@ static linenr_T debuggy_find(bool file, char *fname, linenr_T after, garray_T *g
           tv_free(tv);
         }
       } else if (bp->dbg_val != NULL) {
+        xfree(debug_oldval);
         debug_oldval = typval_tostring(bp->dbg_val, true);
+        xfree(debug_newval);
         debug_newval = typval_tostring(NULL, true);
         tv_free(bp->dbg_val);
         bp->dbg_val = NULL;

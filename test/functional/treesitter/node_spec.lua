@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local eq = t.eq
 local exec_lua = n.exec_lua
@@ -14,12 +15,11 @@ local function lua_eval(lua_expr)
 end
 
 describe('treesitter node API', function()
-  clear()
-
   it('double free tree', function()
     insert('F')
     exec_lua(function()
       vim.treesitter.start(0, 'lua')
+      vim.treesitter.get_parser(0):parse()
       vim.treesitter.get_node():tree()
       vim.treesitter.get_node():tree()
       collectgarbage()
@@ -45,6 +45,7 @@ describe('treesitter node API', function()
     -- this buffer doesn't have filetype set!
     insert('local foo = function() end')
     exec_lua(function()
+      vim.treesitter.get_parser(0, 'lua'):parse()
       _G.node = vim.treesitter.get_node({
         bufnr = 0,
         pos = { 0, 6 }, -- on "foo"
@@ -80,7 +81,7 @@ describe('treesitter node API', function()
     ]])
 
     exec_lua(function()
-      local parser = vim.treesitter.get_parser(0, 'c')
+      local parser = assert(vim.treesitter.get_parser(0, 'c'))
       local tree = parser:parse()[1]
       _G.root = tree:root()
       vim.treesitter.language.inspect('c')
@@ -90,7 +91,7 @@ describe('treesitter node API', function()
       end
     end)
 
-    exec_lua 'node = root:descendant_for_range(0, 11, 0, 16)'
+    exec_lua 'node = root:descendant_for_range(0, 9, 0, 14)'
     eq('int x', lua_eval('node_text(node)'))
 
     exec_lua 'node = node:next_sibling()'
@@ -161,32 +162,6 @@ describe('treesitter node API', function()
     eq(3, lua_eval('child:byte_length()'))
   end)
 
-  it('child_containing_descendant() works', function()
-    insert([[
-      int main() {
-        int x = 3;
-      }]])
-
-    exec_lua(function()
-      local tree = vim.treesitter.get_parser(0, 'c'):parse()[1]
-      _G.root = tree:root()
-      _G.main = _G.root:child(0)
-      _G.body = _G.main:child(2)
-      _G.statement = _G.body:child(1)
-      _G.declarator = _G.statement:child(1)
-      _G.value = _G.declarator:child(1)
-    end)
-
-    eq(lua_eval('main:type()'), lua_eval('root:child_containing_descendant(value):type()'))
-    eq(lua_eval('body:type()'), lua_eval('main:child_containing_descendant(value):type()'))
-    eq(lua_eval('statement:type()'), lua_eval('body:child_containing_descendant(value):type()'))
-    eq(
-      lua_eval('declarator:type()'),
-      lua_eval('statement:child_containing_descendant(value):type()')
-    )
-    eq(vim.NIL, lua_eval('declarator:child_containing_descendant(value)'))
-  end)
-
   it('child_with_descendant() works', function()
     insert([[
       int main() {
@@ -209,5 +184,86 @@ describe('treesitter node API', function()
     eq(lua_eval('declarator:type()'), lua_eval('statement:child_with_descendant(value):type()'))
     eq(lua_eval('value:type()'), lua_eval('declarator:child_with_descendant(value):type()'))
     eq(vim.NIL, lua_eval('value:child_with_descendant(value)'))
+  end)
+
+  it('gets all children with a given field name', function()
+    insert([[
+      function foo(a,b,c)
+      end
+    ]])
+
+    exec_lua(function()
+      local tree = vim.treesitter.get_parser(0, 'lua'):parse()[1]
+      _G.parameters_node = assert(tree:root():named_descendant_for_range(0, 18, 0, 18))
+      _G.children_by_field = _G.parameters_node:field('name')
+    end)
+
+    eq('parameters', lua_eval('parameters_node:type()'))
+    eq(3, lua_eval('#children_by_field'))
+    eq('a', lua_eval('vim.treesitter.get_node_text(children_by_field[1], 0)'))
+    eq('b', lua_eval('vim.treesitter.get_node_text(children_by_field[2], 0)'))
+    eq('c', lua_eval('vim.treesitter.get_node_text(children_by_field[3], 0)'))
+  end)
+
+  it('node access after tree edit', function()
+    insert([[
+      function x()
+        return true
+      end
+    ]])
+    exec_lua(function()
+      local tree = vim.treesitter.get_parser(0, 'lua'):parse()[1]
+
+      -- ensure treesitter does not try to edit the tree inplace
+      tree:copy()
+
+      local node = tree:root():child(0)
+      vim.api.nvim_buf_set_lines(0, 1, 2, false, {})
+      vim.schedule(function()
+        collectgarbage()
+        local a, b, c, d = node:range()
+        _G.range = { a, b, c, d }
+      end)
+    end)
+    eq({ 0, 0, 2, 3 }, lua_eval('range'))
+  end)
+
+  it(
+    'get_node_text() includes trailing newline for buffer source when node end_col == 0',
+    function()
+      insert('local x = 1')
+
+      exec_lua(function()
+        _G.node = vim.treesitter.get_parser(0, 'lua'):parse()[1]:root()
+      end)
+
+      eq('local x = 1\n', lua_eval('vim.treesitter.get_node_text(_G.node, 0)'))
+    end
+  )
+
+  it(
+    'get_node_text() includes trailing newline for string source when node end_col == 0',
+    function()
+      exec_lua(function()
+        local source = 'local x = 1\n'
+        _G.source = source
+        _G.node = vim.treesitter.get_string_parser(source, 'lua'):parse()[1]:root()
+      end)
+
+      eq('local x = 1\n', lua_eval('vim.treesitter.get_node_text(_G.node, _G.source)'))
+    end
+  )
+
+  it('tree:root() is idempotent', function()
+    insert([[
+      function x()
+        return true
+      end
+    ]])
+    exec_lua(function()
+      local tree = vim.treesitter.get_parser(0, 'lua'):parse()[1]
+      assert(tree:root() == tree:root())
+      assert(tree:root() == tree:root():tree():root())
+    end)
   end)
 end)

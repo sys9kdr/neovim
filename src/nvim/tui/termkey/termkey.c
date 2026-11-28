@@ -21,9 +21,7 @@
 # include <io.h>
 #endif
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "tui/termkey/termkey.c.generated.h"
-#endif
+#include "tui/termkey/termkey.c.generated.h"
 
 #ifdef _MSC_VER
 # define strcaseeq(a, b) (_stricmp(a, b) == 0)
@@ -31,7 +29,7 @@
 # define strcaseeq(a, b) (strcasecmp(a, b) == 0)
 #endif
 
-struct TermKeyDriver termkey_driver_ti = {
+static struct TermKeyDriver termkey_driver_ti = {
   .name = "terminfo",
 
   .new_driver = new_driver_ti,
@@ -43,7 +41,7 @@ struct TermKeyDriver termkey_driver_ti = {
   .peekkey = peekkey_ti,
 };
 
-struct TermKeyDriver termkey_driver_csi = {
+static struct TermKeyDriver termkey_driver_csi = {
   .name = "CSI",
 
   .new_driver = new_driver_csi,
@@ -182,6 +180,9 @@ static void print_key(TermKey *tk, TermKeyKey *key)
   case TERMKEY_TYPE_OSC:
     fprintf(stderr, "Operating System Control");
     break;
+  case TERMKEY_TYPE_APC:
+    fprintf(stderr, "Application Program Command");
+    break;
   case TERMKEY_TYPE_UNKNOWN_CSI:
     fprintf(stderr, "unknown CSI\n");
     break;
@@ -231,7 +232,8 @@ TermKeyResult termkey_interpret_string(TermKey *tk, const TermKeyKey *key, const
   }
 
   if (key->type != TERMKEY_TYPE_DCS
-      && key->type != TERMKEY_TYPE_OSC) {
+      && key->type != TERMKEY_TYPE_OSC
+      && key->type != TERMKEY_TYPE_APC) {
     return TERMKEY_RES_NONE;
   }
 
@@ -355,7 +357,7 @@ static TermKey *termkey_alloc(void)
   return tk;
 }
 
-static int termkey_init(TermKey *tk, const char *term)
+static int termkey_init(TermKey *tk, TerminfoEntry *term)
 {
   tk->buffer = xmalloc(tk->buffsize);
   tk->keynames = xmalloc(sizeof(tk->keynames[0]) * (size_t)tk->nkeynames);
@@ -431,7 +433,7 @@ abort_free_keynames:
   return 0;
 }
 
-TermKey *termkey_new_abstract(const char *term, int flags)
+TermKey *termkey_new_abstract(TerminfoEntry *term, int flags)
 {
   TermKey *tk = termkey_alloc();
   if (!tk) {
@@ -622,6 +624,14 @@ size_t termkey_get_buffer_remaining(TermKey *tk)
   return tk->buffsize - tk->buffcount;
 }
 
+/// True if `tk->buffer` starts with a DCS/OSC/APC string whose content starts with a digit, like
+/// a response to a query ("\x1b]52;c;…", "\x1bP1+r…"), not <M-P>, <M-]>, <M-_>.
+bool termkey_response_pending(TermKey *tk)
+{
+  return tk->buffcount > 2 && CHARAT(0) == 0x1b
+         && (CHARAT(1) == 'P' || CHARAT(1) == ']' || CHARAT(1) == '_') && isdigit(CHARAT(2));
+}
+
 static void eat_bytes(TermKey *tk, size_t count)
 {
   if (count >= tk->buffcount) {
@@ -634,40 +644,13 @@ static void eat_bytes(TermKey *tk, size_t count)
   tk->buffcount -= count;
 }
 
-// TODO(dundargoc): we should be able to replace this with utf_char2bytes from mbyte.c
 int fill_utf8(int codepoint, char *str)
 {
-  int nbytes = utf_char2len(codepoint);
-
+  int nbytes = utf_char2bytes(codepoint, str);
   str[nbytes] = 0;
-
-  // This is easier done backwards
-  int b = nbytes;
-  while (b > 1) {
-    b--;
-    str[b] = (char)0x80 | (codepoint & 0x3f);
-    codepoint >>= 6;
-  }
-
-  switch (nbytes) {
-  case 1:
-    str[0] = (codepoint & 0x7f); break;
-  case 2:
-    str[0] = (char)0xc0 | (codepoint & 0x1f); break;
-  case 3:
-    str[0] = (char)0xe0 | (codepoint & 0x0f); break;
-  case 4:
-    str[0] = (char)0xf0 | (codepoint & 0x07); break;
-  case 5:
-    str[0] = (char)0xf8 | (codepoint & 0x03); break;
-  case 6:
-    str[0] = (char)0xfc | (codepoint & 0x01); break;
-  }
-
   return nbytes;
 }
 
-#define UTF8_INVALID 0xFFFD
 static TermKeyResult parse_utf8(const unsigned char *bytes, size_t len, int *cp, size_t *nbytep)
 {
   unsigned nbytes;
@@ -681,7 +664,7 @@ static TermKeyResult parse_utf8(const unsigned char *bytes, size_t len, int *cp,
     return TERMKEY_RES_KEY;
   } else if (b0 < 0xc0) {
     // Starts with a continuation byte - that's not right
-    *cp = UTF8_INVALID;
+    *cp = UNICODE_INVALID;
     *nbytep = 1;
     return TERMKEY_RES_KEY;
   } else if (b0 < 0xe0) {
@@ -700,7 +683,7 @@ static TermKeyResult parse_utf8(const unsigned char *bytes, size_t len, int *cp,
     nbytes = 6;
     *cp = b0 & 0x01;
   } else {
-    *cp = UTF8_INVALID;
+    *cp = UNICODE_INVALID;
     *nbytep = 1;
     return TERMKEY_RES_KEY;
   }
@@ -714,7 +697,7 @@ static TermKeyResult parse_utf8(const unsigned char *bytes, size_t len, int *cp,
 
     cb = bytes[b];
     if (cb < 0x80 || cb >= 0xc0) {
-      *cp = UTF8_INVALID;
+      *cp = UNICODE_INVALID;
       *nbytep = b;
       return TERMKEY_RES_KEY;
     }
@@ -725,14 +708,14 @@ static TermKeyResult parse_utf8(const unsigned char *bytes, size_t len, int *cp,
 
   // Check for overlong sequences
   if ((int)nbytes > utf_char2len(*cp)) {
-    *cp = UTF8_INVALID;
+    *cp = UNICODE_INVALID;
   }
 
   // Check for UTF-16 surrogates or invalid *cps
   if ((*cp >= 0xD800 && *cp <= 0xDFFF)
       || *cp == 0xFFFE
       || *cp == 0xFFFF) {
-    *cp = UTF8_INVALID;
+    *cp = UNICODE_INVALID;
   }
 
   *nbytep = nbytes;
@@ -746,7 +729,7 @@ static void emit_codepoint(TermKey *tk, int codepoint, TermKeyKey *key)
     key->type = TERMKEY_TYPE_KEYSYM;
     key->code.sym = TERMKEY_SYM_SPACE;
     key->modifiers = TERMKEY_KEYMOD_CTRL;
-  } else if (codepoint < 0x20) {
+  } else if (codepoint < 0x20 && !(tk->flags & TERMKEY_FLAG_KEEPC0)) {
     // C0 range
     key->code.codepoint = 0;
     key->modifiers = 0;
@@ -777,7 +760,7 @@ static void emit_codepoint(TermKey *tk, int codepoint, TermKeyKey *key)
     key->type = TERMKEY_TYPE_KEYSYM;
     key->code.sym = TERMKEY_SYM_DEL;
     key->modifiers = 0;
-  } else if (codepoint >= 0x20 && codepoint < 0x80) {
+  } else if (codepoint > 0 && codepoint < 0x80) {
     // ASCII lowbyte range
     key->type = TERMKEY_TYPE_UNICODE;
     key->code.codepoint = codepoint;
@@ -937,6 +920,17 @@ static TermKeyResult peekkey_simple(TermKey *tk, TermKeyKey *key, int force, siz
 
     switch (metakey_result) {
     case TERMKEY_RES_KEY:
+      if (key->event == TERMKEY_EVENT_REPEAT || key->event == TERMKEY_EVENT_RELEASE
+          || key->type == TERMKEY_TYPE_DCS || key->type == TERMKEY_TYPE_OSC
+          || key->type == TERMKEY_TYPE_APC) {
+        // A repeat or release event's modifiers are encoded in its escape sequence, and a
+        // DCS/OSC/APC string (terminal response) is not a key, so a preceding Esc cannot be its
+        // Alt modifier, and can only be an <Esc> press.
+        key->event = TERMKEY_EVENT_PRESS;
+        (*tk->method.emit_codepoint)(tk, b0, key);
+        *nbytep = 1;
+        return TERMKEY_RES_KEY;
+      }
       key->modifiers |= TERMKEY_KEYMOD_ALT;
       (*nbytep)++;
       break;
@@ -962,9 +956,9 @@ static TermKeyResult peekkey_simple(TermKey *tk, TermKeyKey *key, int force, siz
     if (res == TERMKEY_RES_AGAIN && force) {
       // There weren't enough bytes for a complete UTF-8 sequence but caller
       // demands an answer. About the best thing we can do here is eat as many
-      // bytes as we have, and emit a UTF8_INVALID. If the remaining bytes
+      // bytes as we have, and emit a UNICODE_INVALID. If the remaining bytes
       // arrive later, they'll be invalid too.
-      codepoint = UTF8_INVALID;
+      codepoint = UNICODE_INVALID;
       *nbytep = tk->buffcount;
       res = TERMKEY_RES_KEY;
     }
@@ -1296,6 +1290,9 @@ size_t termkey_strfkey(TermKey *tk, char *buffer, size_t len, TermKeyKey *key, T
     break;
   case TERMKEY_TYPE_OSC:
     l = (size_t)snprintf(buffer + pos, len - pos, "OSC");
+    break;
+  case TERMKEY_TYPE_APC:
+    l = (size_t)snprintf(buffer + pos, len - pos, "APC");
     break;
   case TERMKEY_TYPE_UNKNOWN_CSI:
     l = (size_t)snprintf(buffer + pos, len - pos, "CSI %c", key->code.number & 0xff);

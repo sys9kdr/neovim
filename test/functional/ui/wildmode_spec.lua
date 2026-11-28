@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
 local clear, feed, command = n.clear, n.feed, n.command
 local fn = n.fn
 local api = n.api
@@ -424,6 +425,36 @@ describe("'wildmenu'", function()
     ]])
   end)
 
+  it("<C-D> doesn't make statuslines disappear with 'nowildmenu' #36053", function()
+    screen:try_resize(60, 10)
+    command('set laststatus=2 nowildmenu')
+    feed(':sign <C-D>')
+    screen:expect([[
+                                                                  |
+      {1:~                                                           }|*5
+      {3:                                                            }|
+      :sign                                                       |
+      define    jump      list      place     undefine  unplace   |
+      :sign ^                                                      |
+    ]])
+    feed('<Esc>')
+    screen:expect([[
+      ^                                                            |
+      {1:~                                                           }|*7
+      {3:[No Name]                                                   }|
+                                                                  |
+    ]])
+    command('mode')
+    screen:expect_unchanged()
+    feed('ifoobar<Esc>')
+    screen:expect([[
+      fooba^r                                                      |
+      {1:~                                                           }|*7
+      {3:[No Name] [+]                                               }|
+                                                                  |
+    ]])
+  end)
+
   it('works with c_CTRL_Z standard mapping', function()
     screen:add_extra_attr_ids {
       [100] = { background = Screen.colors.Yellow1, foreground = Screen.colors.Black },
@@ -583,6 +614,31 @@ describe('command line completion', function()
       :sign unplace^                           |
     ]])
   end)
+
+  it("lists multibyte tag kinds with 'wildoptions' tagfile", function()
+    local tagfile = 'Xtest-functional-tagfile-tags'
+    t.write_file(
+      tagfile,
+      'foo1\tXfoo1.c\t/^foo1/;"\tƒ\n'
+        .. 'foo2\tXfoo2.c\t/^foo2/;"\tkind:λ\n'
+        .. 'foo3\tXfoo3.c\t/^foo3/;"\tv\n'
+    )
+    t.finally(function()
+      os.remove(tagfile)
+    end)
+    command('set tags=' .. tagfile .. ' wildoptions=tagfile')
+    screen:add_extra_attr_ids {
+      [101] = { bold = true, foreground = Screen.colors.Magenta1 },
+    }
+    feed(':tj foo<C-D>')
+    screen:expect([[
+      {101:tagname kind file}                       |
+      {18:foo1} ƒ {18:Xfoo1.c}                          |
+      {18:foo2} λ {18:Xfoo2.c}                          |
+      {18:foo3} v {18:Xfoo3.c}                          |
+      :tj foo^                                 |
+    ]])
+  end)
 end)
 
 describe('ui/ext_wildmenu', function()
@@ -593,7 +649,7 @@ describe('ui/ext_wildmenu', function()
     screen = Screen.new(25, 5, { rgb = true, ext_wildmenu = true })
   end)
 
-  it('works with :sign <tab>', function()
+  local function test_ext_wildmenu_sign_cmd()
     local expected = {
       'define',
       'jump',
@@ -650,12 +706,53 @@ describe('ui/ext_wildmenu', function()
     }
 
     feed('a')
-    screen:expect {
-      grid = [[
+    screen:expect([[
                                |
       {1:~                        }|*3
       :sign definea^            |
+    ]])
+
+    feed('<Esc>')
+    command('set wildmode=longest,full')
+    feed(':sign u<tab>')
+    screen:expect([[
+                               |
+      {1:~                        }|*3
+      :sign un^                 |
+    ]])
+
+    feed('<tab>')
+    local s_undefine_unplace_0 = {
+      grid = [[
+                               |
+      {1:~                        }|*3
+      :sign undefine^           |
     ]],
+      wildmenu_items = { 'undefine', 'unplace' },
+      wildmenu_pos = 0,
     }
+    screen:expect(s_undefine_unplace_0)
+
+    feed('<Esc>')
+    screen:expect([[
+      ^                         |
+      {1:~                        }|*3
+                               |
+    ]])
+
+    feed(':sign un<tab>')
+    screen:expect(s_undefine_unplace_0)
+  end
+
+  describe('works with :sign <tab>', function()
+    it('with wildoptions=pum', function()
+      command('set wildoptions=pum')
+      test_ext_wildmenu_sign_cmd()
+    end)
+
+    it('with wildoptions=', function()
+      command('set wildoptions=')
+      test_ext_wildmenu_sign_cmd()
+    end)
   end)
 end)

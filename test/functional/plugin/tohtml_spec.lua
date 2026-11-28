@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local exec = n.exec
 local exec_lua = n.exec_lua
@@ -119,10 +120,10 @@ end
 ---@param screen test.functional.ui.screen
 ---@param func function?
 local function run_tohtml_and_assert(screen, func)
-  exec('norm! ggO-;')
-  screen:expect({ any = vim.pesc('-^;') })
+  exec('norm! ggO--;')
+  screen:expect({ any = vim.pesc('--^;') })
   exec('norm! :\rh')
-  screen:expect({ any = vim.pesc('^-;') })
+  screen:expect({ any = vim.pesc('-^-;') })
   local expected = screen:get_snapshot()
   do
     (func or exec)('TOhtml')
@@ -131,7 +132,7 @@ local function run_tohtml_and_assert(screen, func)
   html_syntax_match()
   html_to_extmarks()
   exec('norm! gg0f;')
-  screen:expect({ any = vim.pesc('-^;') })
+  screen:expect({ any = vim.pesc('--^;') })
   exec('norm! :\rh')
   screen:expect({ grid = expected.grid, attr_ids = expected.attr_ids })
 end
@@ -159,6 +160,7 @@ local function test_generates_html(guifont, expect_font)
 
   local out_file = api.nvim_buf_get_name(api.nvim_get_current_buf())
   eq({
+    '<!-- vim: set nomodeline: -->',
     '<!DOCTYPE html>',
     '<html>',
     '<head>',
@@ -185,6 +187,7 @@ describe(':TOhtml', function()
   local screen
   before_each(function()
     clear({ args = { '--clean' } })
+    n.command('packadd nvim.tohtml')
     screen = Screen.new(80, 80, { term_name = 'xterm' })
     exec('colorscheme default')
   end)
@@ -209,9 +212,11 @@ describe(':TOhtml', function()
     exec('set termguicolors')
     local bg = fn.synIDattr(fn.hlID('Normal'), 'bg#', 'gui')
     local fg = fn.synIDattr(fn.hlID('Normal'), 'fg#', 'gui')
+    exec_lua [[vim.o.guifont='Courier New' ]]
     n.command('2,2TOhtml')
     local out_file = api.nvim_buf_get_name(api.nvim_get_current_buf())
     eq({
+      '<!-- vim: set nomodeline: -->',
       '<!DOCTYPE html>',
       '<html>',
       '<head>',
@@ -219,7 +224,7 @@ describe(':TOhtml', function()
       '<title></title>',
       ('<meta name="colorscheme" content="%s"></meta>'):format(api.nvim_get_var('colors_name')),
       '<style>',
-      '* {font-family: monospace}',
+      ('* {font-family: "%s",monospace}'):format(n.eval('&guifont')),
       ('body {background-color: %s; color: %s}'):format(bg, fg),
       '.Visual {background-color: #9b9ea4}',
       '</style>',
@@ -258,6 +263,7 @@ describe(':TOhtml', function()
     exec('set termguicolors')
     exec('syntax enable')
     exec('setf lua')
+    exec_lua('vim.treesitter.stop()') -- Ensure that legacy syntax (not just TS) is tested.
     run_tohtml_and_assert(screen)
   end)
 
@@ -399,6 +405,24 @@ describe(':TOhtml', function()
     exec('set foldtext=foldtext()')
     exec('%fo')
     run_tohtml_and_assert(screen)
+  end)
+
+  it('warns about highlighted foldtext from a Lua callback', function()
+    insert('line1\nline2')
+    exec_lua(function()
+      _G.warnings = {}
+      vim.notify = function(msg)
+        table.insert(_G.warnings, msg)
+      end
+      vim.o.foldtext = function()
+        return { { 'folded', 'Comment' } }
+      end
+    end)
+    exec('%fold')
+    exec_lua([[require('tohtml').tohtml(0)]])
+    eq({
+      'TOhtml: foldtext returning a table with highlights is not supported, HTML may be incorrect',
+    }, exec_lua('return _G.warnings'))
   end)
 
   it('statuscol', function()

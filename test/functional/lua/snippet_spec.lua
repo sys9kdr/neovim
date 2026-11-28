@@ -3,6 +3,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local buf_lines = n.buf_lines
 local clear = n.clear
 local eq = t.eq
@@ -18,8 +19,21 @@ local retry = t.retry
 describe('vim.snippet', function()
   before_each(function()
     clear()
+    exec_lua(function()
+      local function set_snippet_jump(direction, key)
+        vim.keymap.set({ 'i', 's' }, key, function()
+          if vim.snippet.active({ direction = direction }) then
+            return string.format('<Cmd>lua vim.snippet.jump(%d)<CR>', direction)
+          else
+            return key
+          end
+        end, { silent = true, expr = true })
+      end
+
+      set_snippet_jump(1, '<Tab>')
+      set_snippet_jump(-1, '<S-Tab>')
+    end)
   end)
-  after_each(clear)
 
   --- @param snippet string[]
   --- @param expected string[]
@@ -65,6 +79,10 @@ describe('vim.snippet', function()
     -- Regression test: #29658
     api.nvim_buf_set_lines(curbuf, 0, -1, false, {})
     test_expand_success({ '${1:foo^bar}\n' }, { 'foo^bar', '' })
+
+    -- Regression test: #30950
+    api.nvim_buf_set_lines(curbuf, 0, -1, false, {})
+    test_expand_success({ 'a^ b$1', 'b$2', 'd' }, { 'a^ b', 'b', 'd' })
   end)
 
   it('replaces tabs with spaces when expandtab is set', function()
@@ -87,7 +105,14 @@ describe('vim.snippet', function()
   end)
 
   it('inserts known variable value', function()
-    test_expand_success({ '; print($TM_CURRENT_LINE)' }, { 'foo; print(foo)' }, nil, 'foo')
+    local dir = fn.getcwd()
+    api.nvim_buf_set_name(0, dir .. '/Xsnippet.lua')
+    test_expand_success(
+      { '; print($TM_CURRENT_LINE, $TM_DIRECTORY)' },
+      { 'foo; print(foo, ' .. dir .. ')' },
+      nil,
+      'foo'
+    )
   end)
 
   it('uses default when variable is not set', function()
@@ -96,6 +121,20 @@ describe('vim.snippet', function()
 
   it('replaces unknown variables by placeholders', function()
     test_expand_success({ 'print($UNKNOWN)' }, { 'print(UNKNOWN)' })
+  end)
+
+  it('highlights active tabstop with SnippetTabstopActive', function()
+    local function get_extmark_details(col, end_col)
+      return api.nvim_buf_get_extmarks(0, -1, { 0, col }, { 0, end_col }, { details = true })[1][4]
+    end
+
+    test_expand_success({ 'local ${1:name} = ${2:value}' }, { 'local name = value' })
+    eq('SnippetTabstopActive', get_extmark_details(6, 10).hl_group)
+    eq('SnippetTabstop', get_extmark_details(13, 18).hl_group)
+    feed('<Tab>')
+    poke_eventloop()
+    eq('SnippetTabstop', get_extmark_details(6, 10).hl_group)
+    eq('SnippetTabstopActive', get_extmark_details(13, 18).hl_group)
   end)
 
   it('does not jump outside snippet range', function()
@@ -143,6 +182,48 @@ describe('vim.snippet', function()
     feed('<Tab><Tab>') -- Jump to $0
     feed('// Inside') -- Insert text
     eq({ 'class Foo() {', '  // Inside', '}' }, buf_lines(0))
+  end)
+
+  it('handles directly adjacent tabstops (ascending order)', function()
+    test_expand_success({ '${1:one}${2:-two}${3:-three}' }, { 'one-two-three' })
+    feed('1')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('2')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('3')
+    feed('<Tab>')
+    poke_eventloop()
+    eq({ '123' }, buf_lines(0))
+  end)
+
+  it('handles directly adjacent tabstops (descending order)', function()
+    test_expand_success({ '${3:three}${2:-two}${1:-one}' }, { 'three-two-one' })
+    feed('1')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('2')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('3')
+    feed('<Tab>')
+    poke_eventloop()
+    eq({ '321' }, buf_lines(0))
+  end)
+
+  it('handles directly adjacent tabstops (mixed order)', function()
+    test_expand_success({ '${3:three}${1:-one}${2:-two}' }, { 'three-one-two' })
+    feed('1')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('2')
+    feed('<Tab>')
+    poke_eventloop()
+    feed('3')
+    feed('<Tab>')
+    poke_eventloop()
+    eq({ '312' }, buf_lines(0))
   end)
 
   it('handles multiline placeholders', function()
@@ -196,6 +277,52 @@ describe('vim.snippet', function()
     eq(false, exec_lua('return vim.snippet.active()'))
   end)
 
+  it('cancels session on <Esc> from tabstop #39220', function()
+    local ns = api.nvim_create_namespace('nvim.snippet')
+    test_expand_success({ 'local ${1:name} = ${2:value}' }, { 'local name = value' })
+    eq('s', fn.mode())
+    eq(true, exec_lua('return vim.snippet.active()'))
+    t.neq(0, #api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+    feed('<Esc>')
+    poke_eventloop()
+    eq(false, exec_lua('return vim.snippet.active()'))
+    eq(0, #api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+
+    feed('dal')
+    test_expand_success({ 'local $1 = ${2:value}' }, { 'local  = value' })
+    eq('i', fn.mode())
+    eq(true, exec_lua('return vim.snippet.active()'))
+    t.neq(0, #api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+    feed('<Esc>')
+    poke_eventloop()
+    eq(false, exec_lua('return vim.snippet.active()'))
+    eq(0, #api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+
+    -- Esc also cancels the parent session after a nested snippet finishes.
+    feed('dal')
+    test_expand_success({ 'outer $1' }, { 'outer ' })
+    test_expand_success({ 'inner$0' }, { 'outer inner' })
+    eq(true, exec_lua('return vim.snippet.active()'))
+    feed('<Esc>')
+    poke_eventloop()
+    eq(false, exec_lua('return vim.snippet.active()'))
+    eq(0, #api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+  end)
+
+  it('stop session when jumping to $0', function()
+    test_expand_success({ 'local ${1:name} = ${2:value}$0' }, { 'local name = value' })
+    -- Jump to $2
+    feed('<Tab>')
+    poke_eventloop()
+    -- Jump to $0 (stop snippet)
+    feed('<Tab>')
+    poke_eventloop()
+    -- Insert literal \t
+    feed('<Tab>')
+    poke_eventloop()
+    eq({ 'local name = value\t' }, buf_lines(0))
+  end)
+
   it('inserts choice', function()
     test_expand_success({ 'console.${1|assert,log,error|}()' }, { 'console.()' })
     wait_for_pum()
@@ -222,6 +349,23 @@ describe('vim.snippet', function()
     eq({ 'public function foo() {', '\t', '}' }, buf_lines(0))
   end)
 
+  it('does not change the chosen text when jumping back to a choice tabstop', function()
+    test_expand_success(
+      { '${1|public,protected,private|} function ${2:name}() {', '\t$0', '}' },
+      { ' function name() {', '\t', '}' }
+    )
+    wait_for_pum()
+    feed('<C-n><C-y><Tab>')
+    poke_eventloop()
+    feed('<S-Tab>')
+    poke_eventloop()
+    wait_for_pum()
+    feed('<Tab>')
+    poke_eventloop()
+    feed('foo')
+    eq({ 'protected function foo() {', '\t', '}' }, buf_lines(0))
+  end)
+
   it('jumps through adjacent tabstops', function()
     test_expand_success(
       { 'for i=1,${1:to}${2:,step} do\n\t$3\nend' },
@@ -231,7 +375,11 @@ describe('vim.snippet', function()
     feed('<Tab>')
     poke_eventloop()
     feed(',2')
-    eq({ 'for i=1,10,2 do', '\t', 'end' }, buf_lines(0))
+    -- Make sure changes on previous tabstops does not change following ones
+    feed('<S-Tab>')
+    poke_eventloop()
+    feed('20')
+    eq({ 'for i=1,20,2 do', '\t', 'end' }, buf_lines(0))
   end)
 
   it('updates snippet state when built-in completion menu is visible', function()
@@ -290,23 +438,26 @@ describe('vim.snippet', function()
     )
   end)
 
-  it('restores snippet navigation keymaps', function()
-    -- Create a buffer keymap in insert mode that deletes all lines.
-    local curbuf = api.nvim_get_current_buf()
-    exec_lua('vim.api.nvim_buf_set_keymap(..., "i", "<Tab>", "<cmd>normal ggdG<cr>", {})', curbuf)
+  for _, selection in ipairs({ 'inclusive', 'exclusive' }) do
+    it('correct visual selection with multi-byte text and selection=' .. selection, function()
+      exec_lua('vim.o.selection = ...', selection)
+      test_expand_success({ 'function(${1:var口})' }, { '口口function(var口)' }, nil, '口口')
+      feed('foo')
+      eq({ '口口function(foo)' }, buf_lines(0))
+    end)
+  end
 
-    test_expand_success({ 'var $1 = $2' }, { 'var  = ' })
+  it('supports multiple snippet sessions', function()
+    test_expand_success({ 'func $1($3) {', '  $2', '}' }, { 'func () {', '  ', '}' })
 
-    -- While the snippet is active, <Tab> should navigate between tabstops.
-    feed('x')
-    poke_eventloop()
-    feed('<Tab>0')
-    eq({ 'var x = 0' }, buf_lines(0))
+    feed('foo<Tab>')
 
-    exec_lua('vim.snippet.stop()')
+    test_expand_success({ 'var x = $1 + $2' }, { 'func foo() {', '  var x =  + ', '}' })
 
-    -- After exiting the snippet, the buffer keymap should be restored.
-    feed('<Esc>O<cr><Tab>')
-    eq({ '' }, buf_lines(0))
+    feed('a<Tab>b')
+
+    feed('<Tab><Tab>a, b')
+
+    eq({ 'func foo(a, b) {', '  var x = a + b', '}' }, buf_lines(0))
   end)
 end)

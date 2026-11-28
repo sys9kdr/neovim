@@ -3,6 +3,7 @@ local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 local os = require('os')
 
+local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
 local clear, feed, insert = n.clear, n.feed, n.insert
 local command, exec = n.command, n.exec
 local eval = n.eval
@@ -241,7 +242,10 @@ describe('highlight defaults', function()
 
   it('Cursor after `:hi clear|syntax reset` #6508', function()
     command('highlight clear|syntax reset')
-    eq('guifg=bg guibg=fg', eval([[matchstr(execute('hi Cursor'), '\v(gui|cterm).*$')]]))
+    eq(
+      'cterm=reverse guifg=bg guibg=fg',
+      eval([[matchstr(execute('hi Cursor'), '\v(gui|cterm).*$')]])
+    )
   end)
 
   it('Whitespace highlight', function()
@@ -309,11 +313,11 @@ describe('highlight', function()
     feed('gg')
     command('vsplit')
 
-    -- Non-blinking block cursor: does NOT highlight char-at-cursor.
+    -- Visual highlighting does not depend on 'guicursor'.
     command('set guicursor=a:block-blinkon0')
     feed('V')
     screen:expect([[
-      {17:  }^l{17:ine1 foo bar}       │{17:  line1 foo bar}       |
+      {17:  ^line1 foo bar}       │{17:  line1 foo bar}       |
       abcdefghijklmnopqrs   │abcdefghijklmnopqrs   |
       ABCDEFGHIJKLMNOPQRS   │ABCDEFGHIJKLMNOPQRS   |
       {3:[No Name] [+]          }{2:[No Name] [+]         }|
@@ -322,14 +326,14 @@ describe('highlight', function()
 
     feed('<Esc>$vhhh')
     screen:expect([[
-        line1 foo^ {17:bar}       │  line1 foo{17: bar}       |
+        line1 foo{17:^ bar}       │  line1 foo{17: bar}       |
       abcdefghijklmnopqrs   │abcdefghijklmnopqrs   |
       ABCDEFGHIJKLMNOPQRS   │ABCDEFGHIJKLMNOPQRS   |
       {3:[No Name] [+]          }{2:[No Name] [+]         }|
       {5:-- VISUAL --}                                 |
     ]])
 
-    -- Vertical cursor: highlights char-at-cursor. #8983
+    -- Non-blinking block cursor with blinkon0 does not affect Visual highlighting either. #8983
     command('set guicursor=a:block-blinkon175')
     screen:expect([[
         line1 foo{17:^ bar}       │  line1 foo{17: bar}       |
@@ -420,6 +424,87 @@ describe('highlight', function()
       AB{17:CDEFGHIJK}^LMNOPQRS   │AB{17:CDEFGHIJK}LMNOPQRS   |
       {3:[No Name] [+]          }{2:[No Name] [+]         }|
       {5:-- VISUAL BLOCK --}                           |
+    ]])
+  end)
+
+  it('blockwise Visual highlight with virtualedit=block #34235', function()
+    local screen = Screen.new(45, 5)
+    command('set virtualedit=block')
+    insert('foobar\nfoo')
+    feed('0<C-V>k$')
+    screen:expect([[
+      {17:foobar^ }                                      |
+      {17:foo    }                                      |
+      {1:~                                            }|*2
+      {5:-- VISUAL BLOCK --}                           |
+    ]])
+    feed('10l')
+    screen:expect([[
+      {17:foobar          ^ }                            |
+      {17:foo              }                            |
+      {1:~                                            }|*2
+      {5:-- VISUAL BLOCK --}                           |
+    ]])
+  end)
+
+  it("is updated with H/L and 'scrolloff' #36059", function()
+    local screen = Screen.new(40, 10)
+    exec([[
+      call setline(1, map(range(1, 100), "'line ' .. v:val"))
+      set scrolloff=2 nostartofline
+      call cursor(50, 1)
+    ]])
+    feed('z<CR>V')
+    screen:expect([[
+      line 48                                 |
+      line 49                                 |
+      {17:^line 50}                                 |
+      line 51                                 |
+      line 52                                 |
+      line 53                                 |
+      line 54                                 |
+      line 55                                 |
+      line 56                                 |
+      {5:-- VISUAL LINE --}                       |
+    ]])
+    feed('L')
+    screen:expect([[
+      line 48                                 |
+      line 49                                 |
+      {17:line 50}                                 |
+      {17:line 51}                                 |
+      {17:line 52}                                 |
+      {17:line 53}                                 |
+      {17:^line 54}                                 |
+      line 55                                 |
+      line 56                                 |
+      {5:-- VISUAL LINE --}                       |
+    ]])
+    feed('<Esc>V')
+    screen:expect([[
+      line 48                                 |
+      line 49                                 |
+      line 50                                 |
+      line 51                                 |
+      line 52                                 |
+      line 53                                 |
+      {17:^line 54}                                 |
+      line 55                                 |
+      line 56                                 |
+      {5:-- VISUAL LINE --}                       |
+    ]])
+    feed('H')
+    screen:expect([[
+      line 48                                 |
+      line 49                                 |
+      {17:^line 50}                                 |
+      {17:line 51}                                 |
+      {17:line 52}                                 |
+      {17:line 53}                                 |
+      {17:line 54}                                 |
+      line 55                                 |
+      line 56                                 |
+      {5:-- VISUAL LINE --}                       |
     ]])
   end)
 
@@ -592,8 +677,7 @@ describe('highlight', function()
       {1:  }{2:01}{3:234 67}{2:89}{5:             }|
       {4:~                        }|*2
       {7:[No Name] [+]            }|
-      {1:  }{6:-----------------------}|
-      {1:  }{6:-----------------------}|
+      {1:  }{6:-----------------------}|*2
       {1:  }                       |
       {8:[No Name]                }|
                                |
@@ -803,7 +887,7 @@ describe("'listchars' highlight", function()
     feed('lllvj')
     screen:expect([[
       {19:>-------.}a{17:bcd}{103:*}{100:¬}     |
-      {103:>-------.}{17:a}^bcd{19:.}Lorem{1:>}|
+      {103:>-------.}{17:a^b}cd{19:.}Lorem{1:>}|
       {1:¬}                   |
       {1:~                   }|
       -- VISUAL --        |
@@ -811,7 +895,7 @@ describe("'listchars' highlight", function()
     feed('<esc>V')
     screen:expect([[
       {19:>-------.}abcd{19:*}{1:¬}     |
-      {103:>-------.}{17:a}^b{17:cd}{103:.}{17:Lorem}{1:>}|
+      {103:>-------.}{17:a^bcd}{103:.}{17:Lorem}{1:>}|
       {1:¬}                   |
       {1:~                   }|
       -- VISUAL LINE --   |
@@ -938,6 +1022,80 @@ describe('CursorLine and CursorLineNr highlights', function()
     ]])
   end)
 
+  it("'cursorlineopt' global assignments keep the local highlight", function()
+    local screen = Screen.new(20, 5)
+    screen:add_extra_attr_ids {
+      [100] = { background = Screen.colors.Red },
+    }
+    command('highlight CursorLine guibg=Red gui=NONE')
+    command('setlocal cursorline cursorlineopt=both')
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'example' })
+    screen:expect([[
+      {100:^example             }|
+      {1:~                   }|*3
+                          |
+    ]])
+    command('setglobal cursorlineopt=number')
+    eq('both', eval('&l:cursorlineopt'))
+    eq('number', eval('&g:cursorlineopt'))
+    command('redraw!')
+    screen:expect {
+      grid = [[
+        {100:^example             }|
+        {1:~                   }|*3
+                            |
+      ]],
+      unchanged = true,
+    }
+  end)
+
+  it('follows a conceal-aware reflowed cursor line (#14409)', function()
+    local screen = Screen.new(20, 4)
+    local ns = api.nvim_create_namespace('conceal_wrap_cursorline')
+    command('set wrap conceallevel=2 concealcursor= cursorline scrolloff=0 noshowmode')
+    api.nvim_buf_set_lines(0, 0, -1, true, {
+      ('a'):rep(5) .. 'HIDDEN' .. ('b'):rep(14),
+      'line2',
+    })
+    api.nvim_buf_set_extmark(0, ns, 0, 5, { end_col = 11, conceal = '' })
+
+    api.nvim_win_set_cursor(0, { 2, 0 })
+    local concealed = [[
+      aaaaabbbbbbbbbbbbbb |
+      {21:^line2               }|
+      {1:~                   }|
+                          |
+    ]]
+    screen:expect(concealed)
+
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    local revealed = [[
+      {21:^aaaaaHIDDENbbbbbbbbb}|
+      {21:bbbbb               }|
+      line2               |
+                          |
+    ]]
+    screen:expect(revealed)
+
+    command('set concealcursor=n')
+    local concealed_cursor = [[
+      {21:^aaaaabbbbbbbbbbbbbb }|
+      line2               |
+      {1:~                   }|
+                          |
+    ]]
+    screen:expect(concealed_cursor)
+    local changedtick = api.nvim_buf_get_changedtick(0)
+    feed('i')
+    screen:expect(revealed)
+    feed('<Esc>')
+    screen:expect(concealed_cursor)
+    eq(changedtick, api.nvim_buf_get_changedtick(0))
+
+    api.nvim_win_set_cursor(0, { 2, 0 })
+    screen:expect(concealed)
+  end)
+
   it("'cursorlineopt' screenline", function()
     local screen = Screen.new(20, 5)
     screen:add_extra_attr_ids {
@@ -983,7 +1141,8 @@ describe('CursorLine and CursorLineNr highlights', function()
                           |
     ]])
 
-    -- CursorLineNr should not apply to line number when 'cursorlineopt' does not contain "number"
+    -- A dry run adding "number" must not enable CursorLineNr.
+    api.nvim_set_option_value('cursorlineopt', 'number', { operation = 'append', dry_run = true })
     command('set relativenumber numberwidth=2')
     screen:expect([[
       {101:0 }{102:øøøøøøøøøøøø^øøøøøø}|
@@ -1045,25 +1204,6 @@ describe('CursorLine and CursorLineNr highlights', function()
       {101:  }{100:>>>}aaaaaaaaaaaa   |
                           |
     ]])
-
-    command('inoremap <F2> <Cmd>call cursor(1, 1)<CR>')
-    feed('A')
-    screen:expect([[
-      {103:0 }øøøøøøøøøøøøøøøøøø|
-      {101:  }{100:>>>}{102:øøøøøøøøøøøø^   }|
-      {101:1 }aaaaaaaaaaaaaaaaaa|
-      {101:  }{100:>>>}aaaaaaaaaaaa   |
-      {5:-- INSERT --}        |
-    ]])
-
-    feed('<F2>')
-    screen:expect([[
-      {103:0 }{102:^øøøøøøøøøøøøøøøøøø}|
-      {101:  }{100:>>>}øøøøøøøøøøøø   |
-      {101:1 }aaaaaaaaaaaaaaaaaa|
-      {101:  }{100:>>>}aaaaaaaaaaaa   |
-      {5:-- INSERT --}        |
-    ]])
   end)
 
   -- oldtest: Test_cursorline_screenline_resize()
@@ -1101,6 +1241,47 @@ describe('CursorLine and CursorLineNr highlights', function()
       {3:[No Name] [+]                                  }{2:[No Name]                   }|
                                                                                  |
     ]])
+  end)
+
+  -- oldtest: Test_cursorline_screenline_update()
+  it("'cursorlineopt' screenline is updated on various movements", function()
+    local screen = Screen.new(75, 8)
+    exec([[
+      func TestRetab()
+        let w = winwidth(0)
+        call cursor([1, w + 1, 0, w + 1])
+        call line('w0')
+        retab 8
+      endfunc
+
+      call setline(1, repeat('xyz ', 30))
+      set cursorline cursorlineopt=screenline tabstop=8
+      inoremap <F2> <Cmd>call cursor(1, 1)<CR>
+      inoremap <F3> <Cmd>call TestRetab()<CR>
+    ]])
+
+    feed('A')
+    screen:expect([[
+      xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz|
+      {21: xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz ^                              }|
+      {1:~                                                                          }|*5
+      {5:-- INSERT --}                                                               |
+    ]])
+    feed('<F2>')
+    screen:expect([[
+      {21:^xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz}|
+       xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz                               |
+      {1:~                                                                          }|*5
+      {5:-- INSERT --}                                                               |
+    ]])
+    feed('<F3>')
+    screen:expect([[
+      xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz|
+      {21:^ xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz                               }|
+      {1:~                                                                          }|*5
+      {5:-- INSERT --}                                                               |
+    ]])
+    feed('<Esc>')
   end)
 
   -- oldtest: Test_cursorline_after_yank()
@@ -1142,7 +1323,7 @@ describe('CursorLine and CursorLineNr highlights', function()
     feed('V<C-f>zbkkjk')
     screen:expect([[
       {17:abc}                                               |
-      ^a{17:bc}                                               |
+      {17:^abc}                                               |
       abc                                               |*2
       {5:-- VISUAL LINE --}                                 |
     ]])
@@ -1159,30 +1340,25 @@ describe('CursorLine and CursorLineNr highlights', function()
       func Func(timer)
         call cursor(2, 1)
       endfunc
-
-      call timer_start(300, 'Func')
     ]])
-    screen:expect({
-      grid = [[
+    screen:expect([[
       aaaaa                                             |
       bbbbb                                             |
       ccccc                                             |
       {21:^ddddd                                             }|
       {1:~                                                 }|*3
                                                         |
-    ]],
-      timeout = 100,
-    })
-    screen:expect({
-      grid = [[
+    ]])
+    command([[call timer_start(300, 'Func')]])
+    screen:expect_unchanged(false, 100)
+    screen:expect([[
       aaaaa                                             |
       {21:^bbbbb                                             }|
       ccccc                                             |
       ddddd                                             |
       {1:~                                                 }|*3
                                                         |
-    ]],
-    })
+    ]])
   end)
 
   it('with split windows in diff mode', function()
@@ -1205,7 +1381,7 @@ describe('CursorLine and CursorLineNr highlights', function()
     command('windo diffthis')
     screen:expect([[
       {7:  }{9:line 1 some text       }│{7:  }{9:^line 1 some text      }|
-      {7:  }{4:line 2 mo}{27:Re text!}{4:      }│{7:  }{4:line 2 mo}{27:re text}{4:      }|
+      {7:  }{4:line 2 mo}{27:R}{4:e text}{27:!}{4:      }│{7:  }{4:line 2 mo}{27:r}{4:e text      }|
       {7:  }{22:extra line!            }│{7:  }{23:----------------------}|
       {7:  }extra line!            │{7:  }extra line!           |*2
       {7:  }last line ...          │{7:  }last line ...         |
@@ -1217,7 +1393,7 @@ describe('CursorLine and CursorLineNr highlights', function()
     feed('jjjjj')
     screen:expect([[
       {7:  }line 1 some text       │{7:  }line 1 some text      |
-      {7:  }{4:line 2 mo}{27:Re text!}{4:      }│{7:  }{4:line 2 mo}{27:re text}{4:      }|
+      {7:  }{4:line 2 mo}{27:R}{4:e text}{27:!}{4:      }│{7:  }{4:line 2 mo}{27:r}{4:e text      }|
       {7:  }{22:extra line!            }│{7:  }{23:----------------------}|
       {7:  }extra line!            │{7:  }extra line!           |*2
       {7:  }last line ...          │{7:  }last line ...         |
@@ -1233,7 +1409,7 @@ describe('CursorLine and CursorLineNr highlights', function()
     feed('kkkk')
     screen:expect([[
       {7:  }line 1 some text       │{7:  }line 1 some text      |
-      {7:  }{100:line 2 mo}{101:Re text!}{100:      }│{7:  }{100:^line 2 mo}{101:re text}{100:      }|
+      {7:  }{100:line 2 mo}{101:R}{100:e text}{101:!}{100:      }│{7:  }{100:^line 2 mo}{101:r}{100:e text      }|
       {7:  }{22:extra line!            }│{7:  }{23:----------------------}|
       {7:  }extra line!            │{7:  }extra line!           |*2
       {7:  }last line ...          │{7:  }last line ...         |
@@ -1278,6 +1454,34 @@ describe('CursorLine and CursorLineNr highlights', function()
       {1:~                        }│{1:~                       }|*6
       {3:[No Name] [+]             }{2:[No Name] [+]           }|
                                                         |
+    ]])
+  end)
+
+  it('CursorLine overlays hl group linked to Normal', function()
+    local screen = Screen.new(50, 12)
+    screen:add_extra_attr_ids({
+      [101] = { background = Screen.colors.Grey90, foreground = Screen.colors.Grey100 },
+      [102] = { background = Screen.colors.DarkGray, foreground = Screen.colors.WebGreen },
+    })
+    command('hi Normal guibg=black guifg=white')
+    command('hi def link Test Normal')
+    feed('ifoo bar<ESC>')
+    feed(':call matchadd("Test", "bar")<cr>')
+    command('set cursorline')
+    screen:expect([[
+      {21:foo }{101:ba^r}{21:                                           }|
+      {1:~                                                 }|*10
+      :call matchadd("Test", "bar")                     |
+    ]])
+    api.nvim_buf_set_lines(0, 0, -1, false, { 'aaaaa', 'bbbbb' })
+    command('hi AAA guifg=Green guibg=DarkGrey ctermfg=Green ctermbg=DarkGrey')
+    fn.matchadd('AAA', 'aaaaa')
+    command('setlocal winhighlight=Normal:NormalFloat')
+    screen:expect([[
+      {102:aaaa^a}{21:                                             }|
+      {4:bbbbb                                             }|
+      {11:~                                                 }|*9
+      :call matchadd("Test", "bar")                     |
     ]])
   end)
 end)
@@ -1327,6 +1531,24 @@ describe('CursorColumn highlight', function()
     ]])
   end)
 
+  -- oldtest: Test_cursorcolumn_virtualedit()
+  it('is correct with operator on empty line and virtualedit', function()
+    exec([[
+      set virtualedit=all
+      set cursorcolumn
+      call setline(1, ['', '', ''])
+      call cursor(3, 1)
+    ]])
+    screen:expect([[
+      {21: }                                                 |*2
+      ^                                                  |
+      {1:~                                                 }|*4
+                                                        |
+    ]])
+    feed('<Del>')
+    screen:expect_unchanged()
+  end)
+
   -- oldtest: Test_cursorcolumn_callback()
   it('is updated if cursor is moved from timer', function()
     exec([[
@@ -1337,30 +1559,25 @@ describe('CursorColumn highlight', function()
       func Func(timer)
         call cursor(1, 1)
       endfunc
-
-      call timer_start(300, 'Func')
     ]])
-    screen:expect({
-      grid = [[
+    screen:expect([[
       aaaa{21:a}                                             |
       bbbb{21:b}                                             |
       cccc{21:c}                                             |
       dddd^d                                             |
       {1:~                                                 }|*3
                                                         |
-    ]],
-      timeout = 100,
-    })
-    screen:expect({
-      grid = [[
+    ]])
+    command([[call timer_start(300, 'Func')]])
+    screen:expect_unchanged(false, 100)
+    screen:expect([[
       ^aaaaa                                             |
       {21:b}bbbb                                             |
       {21:c}cccc                                             |
       {21:d}dddd                                             |
       {1:~                                                 }|*3
                                                         |
-    ]],
-    })
+    ]])
   end)
 
   it('is not shown on current line with virtualedit', function()
@@ -1400,6 +1617,100 @@ describe('CursorColumn highlight', function()
       {100:line 2  ^                                          }|
       line 3  {30: }                                         |
       {1:~                                                 }|*4
+                                                        |
+    ]])
+  end)
+
+  it('is updated with completion active #39153', function()
+    command('set autocomplete cursorcolumn')
+    feed('iasdf<CR>')
+    screen:expect([[
+      {21:a}sdf                                              |
+      ^                                                  |
+      {1:~                                                 }|*5
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('a')
+    screen:expect([[
+      a{21:s}df                                              |
+      a^                                                 |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('s')
+    screen:expect([[
+      as{21:d}f                                              |
+      as^                                                |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('d')
+    screen:expect([[
+      asd{21:f}                                              |
+      asd^                                               |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('f')
+    screen:expect([[
+      asdf{21: }                                             |
+      asdf^                                              |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('g')
+    screen:expect([[
+      asdf {21: }                                            |
+      asdfg^                                             |
+      {1:~                                                 }|*5
+      {5:-- INSERT --}                                      |
+    ]])
+    feed(' ')
+    screen:expect([[
+      asdf  {21: }                                           |
+      asdfg ^                                            |
+      {1:~                                                 }|*5
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('<BS>')
+    screen:expect([[
+      asdf {21: }                                            |
+      asdfg^                                             |
+      {1:~                                                 }|*5
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('<BS>')
+    screen:expect([[
+      asdf{21: }                                             |
+      asdf^                                              |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('<BS>')
+    screen:expect([[
+      asd{21:f}                                              |
+      asd^                                               |
+      {4:asdf           }{1:                                   }|
+      {1:~                                                 }|*4
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('h')
+    screen:expect([[
+      asdf{21: }                                             |
+      asdh^                                              |
+      {1:~                                                 }|*5
+      {5:-- INSERT --}                                      |
+    ]])
+    feed('<Esc>')
+    screen:expect([[
+      asd{21:f}                                              |
+      asd^h                                              |
+      {1:~                                                 }|*5
                                                         |
     ]])
   end)
@@ -2038,20 +2349,24 @@ describe("'winhighlight' highlight", function()
   end)
 
   it('can override Tabline', function()
+    screen:add_extra_attr_ids {
+      [100] = { reverse = true, background = Screen.colors.Red, foreground = Screen.colors.Grey100 },
+      [101] = { reverse = true, background = Screen.colors.DarkBlue },
+    }
     command('tabnew')
     command('set winhl=TabLine:Background1,TabLineSel:ErrorMsg')
 
     screen:expect([[
-      {20: No Name] }{15: No Name]}{20:X}|
+      {24: No Name] }{100: No Name]}{24:X}|
       ^                    |
-      {0:~                   }|*5
+      {1:~                   }|*5
                           |
     ]])
     command('tabnext')
     screen:expect([[
-      {21: No Name] }{1: No Name]}{20:X}|
+      {5: No Name] }{101: No Name]}{24:X}|
       ^                    |
-      {0:~                   }|*5
+      {1:~                   }|*5
                           |
     ]])
   end)
@@ -2548,5 +2863,19 @@ describe('fg/bg special colors', function()
     eq(new_guibg, eval('synIDattr(hlID("Visual"), "fg#")'))
     eq(new_guifg, eval('synIDattr(hlID("Visual"), "bg#")'))
     eq(new_guibg, eval('synIDattr(hlID("Visual"), "sp#")'))
+  end)
+
+  it('changed highlight is reflected in messages before redraw #17832', function()
+    local screen = Screen.new(50, 7, { rgb = true })
+    command('set termguicolors')
+    -- :echomsg in the same request, before the next redraw.
+    command('call nvim_set_hl(0, "MsgArea", {"fg": "Red"}) | echomsg "foo"')
+    screen:expect({
+      grid = [[
+        ^                                                  |
+        {1:~                                                 }|*5
+        {19:foo                                               }|
+      ]],
+    })
   end)
 end)

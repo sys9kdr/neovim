@@ -1,8 +1,12 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "nvim/api/private/defs.h"
+#include "nvim/api/private/helpers.h"
+#include "nvim/api/win_config.h"
 #include "nvim/ascii_defs.h"
 #include "nvim/autocmd.h"
 #include "nvim/buffer_defs.h"
@@ -11,6 +15,7 @@
 #include "nvim/cmdexpand_defs.h"
 #include "nvim/cursor.h"
 #include "nvim/cursor_shape.h"
+#include "nvim/decoration.h"
 #include "nvim/diff.h"
 #include "nvim/digraph.h"
 #include "nvim/drawscreen.h"
@@ -19,6 +24,7 @@
 #include "nvim/eval/vars.h"
 #include "nvim/ex_getln.h"
 #include "nvim/fold.h"
+#include "nvim/garray.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/grid.h"
@@ -27,6 +33,7 @@
 #include "nvim/indent_c.h"
 #include "nvim/insexpand.h"
 #include "nvim/macros_defs.h"
+#include "nvim/mark.h"
 #include "nvim/mbyte.h"
 #include "nvim/memline.h"
 #include "nvim/memory.h"
@@ -44,18 +51,29 @@
 #include "nvim/spellfile.h"
 #include "nvim/spellsuggest.h"
 #include "nvim/strings.h"
+#include "nvim/tag.h"
+#include "nvim/terminal.h"
 #include "nvim/types_defs.h"
+#include "nvim/ui.h"
 #include "nvim/vim_defs.h"
 #include "nvim/window.h"
+#include "nvim/winfloat.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "optionstr.c.generated.h"
-#endif
+typedef enum {
+  kTopLevel,
+  kItemGroup,
+  kHighlightScope,
+} StlScopeType;
 
-static const char e_unclosed_expression_sequence[]
-  = N_("E540: Unclosed expression sequence");
+#include "options_keysets.generated.h"
+#include "optionstr.c.generated.h"
+
+static const char e_illegal_character_after_chr[]
+  = N_("E535: Illegal character after <%c>");
 static const char e_comma_required[]
   = N_("E536: Comma required");
+static const char e_unclosed_expression_sequence[]
+  = N_("E540: Unclosed expression sequence");
 static const char e_unbalanced_groups[]
   = N_("E542: Unbalanced groups");
 static const char e_backupext_and_patchmode_are_equal[]
@@ -69,43 +87,41 @@ static const char e_wrong_character_width_for_field_str[]
 
 /// All possible flags for 'shm'.
 /// the literal chars before 0 are removed flags. these are safely ignored
-static char SHM_ALL[] = { SHM_RO, SHM_MOD, SHM_LINES,
-                          SHM_WRI, SHM_ABBREVIATIONS, SHM_WRITE, SHM_TRUNC, SHM_TRUNCALL,
-                          SHM_OVER, SHM_OVERALL, SHM_SEARCH, SHM_ATTENTION, SHM_INTRO,
-                          SHM_COMPLETIONMENU, SHM_COMPLETIONSCAN, SHM_RECORDING, SHM_FILEINFO,
-                          SHM_SEARCHCOUNT, 'n', 'f', 'x', 'i', 0, };
+static char SHM_ALL[] = { kShmRo, kShmMod, kShmLines,
+                          kShmWri, kShmAbbreviations, kShmWrite, kShmTrunc, kShmTruncall,
+                          kShmOver, kShmOverall, kShmSearch, kShmAttention, kShmIntro,
+                          kShmCompletionmenu, kShmCompletionscan, kShmRecording, kShmFileinfo,
+                          kShmSearchcount, kShmUndo, 'n', 'f', 'x', 'i', 0, };
 
 /// After setting various option values: recompute variables that depend on
 /// option values.
 void didset_string_options(void)
 {
-  opt_strings_flags(p_cmp, opt_cmp_values, &cmp_flags, true);
-  opt_strings_flags(p_bkc, opt_bkc_values, &bkc_flags, true);
-  opt_strings_flags(p_bo, opt_bo_values, &bo_flags, true);
-  opt_strings_flags(p_cot, opt_cot_values, &cot_flags, true);
-  opt_strings_flags(p_ssop, opt_ssop_values, &ssop_flags, true);
-  opt_strings_flags(p_vop, opt_ssop_values, &vop_flags, true);
-  opt_strings_flags(p_fdo, opt_fdo_values, &fdo_flags, true);
-  opt_strings_flags(p_dy, opt_dy_values, &dy_flags, true);
-  opt_strings_flags(p_jop, opt_jop_values, &jop_flags, true);
-  opt_strings_flags(p_rdb, opt_rdb_values, &rdb_flags, true);
-  opt_strings_flags(p_tc, opt_tc_values, &tc_flags, false);
-  opt_strings_flags(p_tpf, opt_tpf_values, &tpf_flags, true);
-  opt_strings_flags(p_ve, opt_ve_values, &ve_flags, true);
-  opt_strings_flags(p_swb, opt_swb_values, &swb_flags, true);
-  opt_strings_flags(p_tcl, opt_tcl_values, &tcl_flags, true);
-  opt_strings_flags(p_wop, opt_wop_values, &wop_flags, true);
-  opt_strings_flags(p_cb, opt_cb_values, &cb_flags, true);
+  check_str_opt(kOptCasemap, NULL, NULL);
+  check_str_opt(kOptBackupcopy, NULL, NULL);
+  check_str_opt(kOptBelloff, NULL, NULL);
+  check_str_opt(kOptCompleteopt, NULL, NULL);
+  check_str_opt(kOptSessionoptions, NULL, NULL);
+  check_str_opt(kOptViewoptions, NULL, NULL);
+  check_str_opt(kOptFoldopen, NULL, NULL);
+  check_str_opt(kOptDisplay, NULL, NULL);
+  check_str_opt(kOptJumpoptions, NULL, NULL);
+  check_str_opt(kOptRedrawdebug, NULL, NULL);
+  check_str_opt(kOptTagcase, NULL, NULL);
+  check_str_opt(kOptTermpastefilter, NULL, NULL);
+  check_str_opt(kOptVirtualedit, NULL, NULL);
+  check_str_opt(kOptSwitchbuf, NULL, NULL);
+  check_str_opt(kOptTabclose, NULL, NULL);
+  check_str_opt(kOptWildoptions, NULL, NULL);
+  check_str_opt(kOptClipboard, NULL, NULL);
 }
 
-char *illegal_char(char *errbuf, size_t errbuflen, int c)
+static const char *illegal_char(const CharBuf *errbuf, int c)
 {
   if (errbuf == NULL) {
     return "";
   }
-  vim_snprintf(errbuf, errbuflen, _("E539: Illegal character <%s>"),
-               transchar(c));
-  return errbuf;
+  return opt_error(errbuf, N_("E539: Illegal character <%s>"), transchar(c));
 }
 
 /// Check string options in a buffer for NULL value.
@@ -117,11 +133,8 @@ void check_buf_options(buf_T *buf)
   check_string_option(&buf->b_p_ff);
   check_string_option(&buf->b_p_def);
   check_string_option(&buf->b_p_inc);
-  check_string_option(&buf->b_p_inex);
-  check_string_option(&buf->b_p_inde);
   check_string_option(&buf->b_p_indk);
   check_string_option(&buf->b_p_fp);
-  check_string_option(&buf->b_p_fex);
   check_string_option(&buf->b_p_kp);
   check_string_option(&buf->b_p_mps);
   check_string_option(&buf->b_p_fo);
@@ -147,21 +160,18 @@ void check_buf_options(buf_T *buf)
   check_string_option(&buf->b_p_cinsd);
   check_string_option(&buf->b_p_cot);
   check_string_option(&buf->b_p_cpt);
-  check_string_option(&buf->b_p_cfu);
-  check_string_option(&buf->b_p_ofu);
   check_string_option(&buf->b_p_keymap);
+  check_string_option(&buf->b_p_gefm);
   check_string_option(&buf->b_p_gp);
   check_string_option(&buf->b_p_mp);
   check_string_option(&buf->b_p_efm);
   check_string_option(&buf->b_p_ep);
   check_string_option(&buf->b_p_path);
   check_string_option(&buf->b_p_tags);
-  check_string_option(&buf->b_p_ffu);
-  check_string_option(&buf->b_p_tfu);
   check_string_option(&buf->b_p_tc);
   check_string_option(&buf->b_p_dict);
+  check_string_option(&buf->b_p_dia);
   check_string_option(&buf->b_p_tsr);
-  check_string_option(&buf->b_p_tsrfu);
   check_string_option(&buf->b_p_lw);
   check_string_option(&buf->b_p_bkc);
   check_string_option(&buf->b_p_menc);
@@ -221,7 +231,7 @@ int check_signcolumn(char *scl, win_T *wp)
     return FAIL;
   }
 
-  if (check_opt_strings(val, opt_scl_values, false) == OK) {
+  if (opt_strings_flags(val, opt_scl_values, NULL, false, NULL) == NULL) {
     if (wp == NULL) {
       return OK;
     }
@@ -266,74 +276,104 @@ int check_signcolumn(char *scl, win_T *wp)
   return OK;
 }
 
-/// Check validity of options with the 'statusline' format.
-/// Return an untranslated error message or NULL.
-const char *check_stl_option(char *s)
+/// Check validity of string with the 'statusline' format until the end of the current scope.
+///
+/// @param errbuf  Buffer for error message, or NULL when only checking validity.
+/// @param scope_type  Type of current scope.
+/// @return An untranslated error message or NULL.
+static const char *check_stl_str_adv_scope(char **s, const CharBuf *errbuf, StlScopeType scope_type)
 {
-  int groupdepth = 0;
-  static char errbuf[ERR_BUFLEN];
-
-  while (*s) {
+  while (**s) {
     // Check for valid keys after % sequences
-    while (*s && *s != '%') {
-      s++;
+    while (**s && **s != '%') {
+      (*s)++;
     }
-    if (!*s) {
+    if (!**s) {
       break;
     }
-    s++;
-    if (*s == '%' || *s == STL_TRUNCMARK || *s == STL_SEPARATE) {
-      s++;
+    (*s)++;
+    if (**s == '%' || **s == STL_TRUNCMARK || **s == STL_SEPARATE) {
+      (*s)++;
       continue;
     }
-    if (*s == ')') {
-      s++;
-      if (--groupdepth < 0) {
-        break;
+    if (**s == ')') {
+      (*s)++;
+      return scope_type == kItemGroup ? NULL : e_unbalanced_groups;
+    }
+    if (**s == STL_HIGHLIGHT) {
+      (*s)++;
+      if (**s == '(') {
+        (*s)++;
+        const char *err = check_stl_str_adv_scope(s, errbuf, kHighlightScope);
+        if (err == NULL) {
+          continue;
+        } else {
+          return err;
+        }
+      } else if (**s == ')') {
+        (*s)++;
+        return scope_type == kHighlightScope ? NULL : e_unbalanced_groups;
+      }
+      while (**s && **s != STL_HIGHLIGHT) {
+        (*s)++;
+      }
+      if (**s) {
+        (*s)++;
       }
       continue;
     }
-    if (*s == '-') {
-      s++;
+    if (**s == '-') {
+      (*s)++;
     }
-    while (ascii_isdigit(*s)) {
-      s++;
+    while (ascii_isdigit(**s)) {
+      (*s)++;
     }
-    if (*s == STL_USER_HL) {
+    if (**s == STL_USER_HL) {
       continue;
     }
-    if (*s == '.') {
-      s++;
-      while (*s && ascii_isdigit(*s)) {
-        s++;
+    if (**s == '.') {
+      (*s)++;
+      while (**s && ascii_isdigit(**s)) {
+        (*s)++;
       }
     }
-    if (*s == '(') {
-      groupdepth++;
-      continue;
+    if (**s == '(') {
+      (*s)++;
+      const char *err = check_stl_str_adv_scope(s, errbuf, kItemGroup);
+      if (err == NULL) {
+        continue;
+      } else {
+        return err;
+      }
     }
-    if (vim_strchr(STL_ALL, (uint8_t)(*s)) == NULL) {
-      return illegal_char(errbuf, sizeof(errbuf), (uint8_t)(*s));
+    if (vim_strchr(STL_ALL, (uint8_t)(**s)) == NULL) {
+      return illegal_char(errbuf, (uint8_t)(**s));
     }
-    if (*s == '{') {
-      bool reevaluate = (*++s == '%');
+    if (**s == '{') {
+      bool reevaluate = (*(++*s) == '%');
 
-      if (reevaluate && *++s == '}') {
+      if (reevaluate && *(++*s) == '}') {
         // "}" is not allowed immediately after "%{%"
-        return illegal_char(errbuf, sizeof(errbuf), '}');
+        return illegal_char(errbuf, '}');
       }
-      while ((*s != '}' || (reevaluate && s[-1] != '%')) && *s) {
-        s++;
+      while ((**s != '}' || (reevaluate && (*s)[-1] != '%')) && **s) {
+        (*s)++;
       }
-      if (*s != '}') {
+      if (**s != '}') {
         return e_unclosed_expression_sequence;
       }
     }
   }
-  if (groupdepth != 0) {
-    return e_unbalanced_groups;
-  }
-  return NULL;
+  return scope_type == kTopLevel ? NULL : e_unbalanced_groups;
+}
+
+/// Check validity of options with the 'statusline' format.
+///
+/// @param errbuf  Buffer for error message, or NULL when only checking validity.
+/// @return An untranslated error message or NULL.
+const char *check_stl_option(char *s, const CharBuf *errbuf)
+{
+  return check_stl_str_adv_scope(&s, errbuf, kTopLevel);
 }
 
 /// Check for a "normal" directory or file name in some options.  Disallow a
@@ -347,29 +387,59 @@ bool check_illegal_path_names(char *val, uint32_t flags)
               && strpbrk(val, "*?[|;&<>\r\n") != NULL));
 }
 
+static const char **opt_values(OptIndex idx, size_t *values_len)
+{
+  OptIndex idx1 = idx == kOptViewoptions ? kOptSessionoptions
+                                         : idx == kOptFileformats ? kOptFileformat
+                                                                  : idx;
+
+  vimoption_T *opt = get_option(idx1);
+  if (values_len != NULL) {
+    *values_len = opt->values_len;
+  }
+  return opt->values;
+}
+
+static const char *check_str_opt(OptIndex idx, char **varp, const CharBuf *errbuf)
+{
+  vimoption_T *opt = get_option(idx);
+  if (varp == NULL) {
+    varp = opt->var;
+  }
+  bool list = opt->flags & (kOptFlagComma | kOptFlagOneComma);
+  const char **values = opt_values(idx, NULL);
+  return opt_strings_flags(*varp, values, opt->flags_var, list, errbuf);
+}
+
+int expand_set_str_generic(optexpand_T *args, int *numMatches, char ***matches)
+{
+  size_t values_len;
+  const char **values = opt_values(args->oe_idx, &values_len);
+  return expand_set_opt_string(args, values, values_len, numMatches, matches);
+}
+
 /// An option that accepts a list of flags is changed.
 /// e.g. 'viewoptions', 'switchbuf', 'casemap', etc.
-static const char *did_set_opt_flags(char *val, const char **values, unsigned *flagp, bool list)
+const char *did_set_str_generic(optset_T *args)
 {
-  if (opt_strings_flags(val, values, flagp, list) != OK) {
-    return e_invarg;
-  }
-  return NULL;
+  return check_str_opt(args->os_idx, args->os_varp, args->os_errbuf);
 }
 
-/// An option that accepts a list of string values is changed.
-/// e.g. 'nrformats', 'scrollopt', 'wildoptions', etc.
-static const char *did_set_opt_strings(char *val, const char **values, bool list)
+/// Validate named string values without updating derived flags.
+const char *validate_str_generic(optset_T *args)
 {
-  return did_set_opt_flags(val, values, NULL, list);
+  vimoption_T *opt = get_option(args->os_idx);
+  char *value = args->os_newval.data.string.data;
+  return opt_strings_flags(value, opt_values(args->os_idx, NULL), NULL,
+                           opt->flags & kOptFlagComma, args->os_errbuf);
 }
 
-/// An option which is a list of flags is set.  Valid values are in "flags".
-static const char *did_set_option_listflag(char *val, char *flags, char *errbuf, size_t errbuflen)
+/// Validate a list of character flags against "flags".
+static const char *check_option_listflag(char *val, char *flags, const CharBuf *errbuf)
 {
   for (char *s = val; *s; s++) {
     if (vim_strchr(flags, (uint8_t)(*s)) == NULL) {
-      return illegal_char(errbuf, errbuflen, (uint8_t)(*s));
+      return illegal_char(errbuf, (uint8_t)(*s));
     }
   }
 
@@ -395,7 +465,9 @@ static int expand_set_opt_string(optexpand_T *args, const char **values, size_t 
   }
 
   for (const char **val = values; *val != NULL; val++) {
-    if (include_orig_val && *option_val != NUL) {
+    if (**val == NUL) {
+      continue;  // Ignore empty
+    } else if (include_orig_val && *option_val != NUL) {
       if (strcmp(*val, option_val) == 0) {
         continue;
       }
@@ -486,32 +558,35 @@ static int expand_set_opt_listflag(optexpand_T *args, char *flags, int *numMatch
   return OK;
 }
 
+static bool completing_value_for_subopt(optexpand_T *args, const char *name_suffix)
+{
+  const char *colon = args->oe_xp->xp_pattern - 1;
+  const size_t len = strlen(name_suffix);
+
+  return colon - args->oe_set_arg >= (int)len
+         && strncmp(colon - len, name_suffix, len) == 0;
+}
+
 /// The 'ambiwidth' option is changed.
 const char *did_set_ambiwidth(optset_T *args FUNC_ATTR_UNUSED)
 {
-  if (check_opt_strings(p_ambw, opt_ambw_values, false) != OK) {
-    return e_invarg;
-  }
   return check_chars_options();
 }
 
-int expand_set_ambiwidth(optexpand_T *args, int *numMatches, char ***matches)
+/// The 'emoji' option is changed.
+const char *did_set_emoji(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_ambw_values,
-                               ARRAY_SIZE(opt_ambw_values) - 1,
-                               numMatches,
-                               matches);
+  const char *errmsg = check_str_opt(kOptAmbiwidth, NULL, args->os_errbuf);
+  if (errmsg != NULL) {
+    return errmsg;
+  }
+  return check_chars_options();
 }
 
 /// The 'background' option is changed.
 const char *did_set_background(optset_T *args)
 {
-  if (check_opt_strings(p_bg, opt_bg_values, false) != OK) {
-    return e_invarg;
-  }
-
-  if (args->os_oldval.string.data[0] == *p_bg) {
+  if (args->os_oldval.data.string.data[0] == *p_bg) {
     // Value was not changed
     return NULL;
   }
@@ -530,45 +605,46 @@ const char *did_set_background(optset_T *args)
     check_string_option(&p_bg);
     init_highlight(false, false);
   }
-  return NULL;
-}
 
-int expand_set_background(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_bg_values,
-                               ARRAY_SIZE(opt_bg_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'backspace' option is changed.
-const char *did_set_backspace(optset_T *args FUNC_ATTR_UNUSED)
-{
-  if (ascii_isdigit(*p_bs)) {
-    if (*p_bs != '2') {
-      return e_invarg;
+  // Notify all terminal buffers that the background color changed so they can
+  // send a theme update notification
+  FOR_ALL_BUFFERS(buf) {
+    if (buf->terminal) {
+      terminal_notify_theme(buf->terminal, dark);
     }
-  } else if (check_opt_strings(p_bs, opt_bs_values, true) != OK) {
-    return e_invarg;
   }
+
   return NULL;
 }
 
-int expand_set_backspace(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'backspace' option.
+const char *validate_backspace(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_bs_values,
-                               ARRAY_SIZE(opt_bs_values) - 1,
-                               numMatches,
-                               matches);
+  char *value = args->os_newval.data.string.data;
+  // Preserve the legacy numeric spelling accepted by :set.
+  if (ascii_isdigit(*value)) {
+    return *value == '2' ? NULL : e_invarg;
+  }
+  return validate_str_generic(args);
+}
+
+const char *validate_backupcopy(optset_T *args)
+{
+  unsigned flags;
+  const char *errmsg = opt_strings_flags(args->os_newval.data.string.data, opt_bkc_values, &flags,
+                                         true, args->os_errbuf);
+  if (errmsg != NULL) {
+    return errmsg;
+  }
+  // Must have exactly one of "auto", "yes" and "no".
+  return ((flags & kOptBkcFlagAuto) != 0) + ((flags & kOptBkcFlagYes) != 0)
+         + ((flags & kOptBkcFlagNo) != 0) == 1 ? NULL : e_invarg;
 }
 
 /// The 'backupcopy' option is changed.
 const char *did_set_backupcopy(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  const char *oldval = args->os_oldval.string.data;
+  buf_T *buf = args->os_buf;
   int opt_flags = args->os_flags;
   char *bkc = p_bkc;
   unsigned *flags = &bkc_flags;
@@ -585,55 +661,25 @@ const char *did_set_backupcopy(optset_T *args)
     // make the local value empty: use the global value
     *flags = 0;
   } else {
-    if (opt_strings_flags(bkc, opt_bkc_values, flags, true) != OK) {
-      return e_invarg;
-    }
-
-    if (((*flags & kOptBkcFlagAuto) != 0)
-        + ((*flags & kOptBkcFlagYes) != 0)
-        + ((*flags & kOptBkcFlagNo) != 0) != 1) {
-      // Must have exactly one of "auto", "yes"  and "no".
-      opt_strings_flags(oldval, opt_bkc_values, flags, true);
-      return e_invarg;
+    const char *errmsg = opt_strings_flags(bkc, opt_bkc_values, flags, true, args->os_errbuf);
+    if (errmsg != NULL) {
+      return errmsg;
     }
   }
 
   return NULL;
 }
 
-int expand_set_backupcopy(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'backupext' or 'patchmode' option.
+const char *validate_backupext_or_patchmode(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_bkc_values,
-                               ARRAY_SIZE(opt_bkc_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'backupext' or the 'patchmode' option is changed.
-const char *did_set_backupext_or_patchmode(optset_T *args FUNC_ATTR_UNUSED)
-{
-  if (strcmp(*p_bex == '.' ? p_bex + 1 : p_bex,
-             *p_pm == '.' ? p_pm + 1 : p_pm) == 0) {
+  char *bex = args->os_idx == kOptBackupext ? args->os_newval.data.string.data : p_bex;
+  char *pm = args->os_idx == kOptPatchmode ? args->os_newval.data.string.data : p_pm;
+  if (strcmp(*bex == '.' ? bex + 1 : bex, *pm == '.' ? pm + 1 : pm) == 0) {
     return e_backupext_and_patchmode_are_equal;
   }
 
   return NULL;
-}
-
-/// The 'belloff' option is changed.
-const char *did_set_belloff(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_bo, opt_bo_values, &bo_flags, true);
-}
-
-int expand_set_belloff(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_bo_values,
-                               ARRAY_SIZE(opt_bo_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// The 'breakat' option is changed.
@@ -655,56 +701,48 @@ const char *did_set_breakat(optset_T *args FUNC_ATTR_UNUSED)
 /// The 'breakindentopt' option is changed.
 const char *did_set_breakindentopt(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  char **varp = (char **)args->os_varp;
-
-  if (briopt_check(*varp, varp == &win->w_p_briopt ? win : NULL) == FAIL) {
-    return e_invarg;
-  }
+  win_T *win = args->os_win;
+  // Apply it to the window, or to nothing if setting the global value.
+  bool is_local = args->os_varp == (void *)&win->w_p_briopt;
+  briopt_check(is_local ? win : NULL);
 
   // list setting requires a redraw
-  if (varp == &win->w_p_briopt && win->w_briopt_list) {
+  if (is_local && win->w_briopt_list) {
     redraw_all_later(UPD_NOT_VALID);
   }
 
   return NULL;
 }
 
-int expand_set_breakindentopt(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'buftype' option.
+const char *validate_buftype(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_briopt_values,
-                               ARRAY_SIZE(opt_briopt_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'bufhidden' option is changed.
-const char *did_set_bufhidden(optset_T *args)
-{
-  buf_T *buf = (buf_T *)args->os_buf;
-  return did_set_opt_strings(buf->b_p_bh, opt_bh_values, false);
-}
-
-int expand_set_bufhidden(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_bh_values,
-                               ARRAY_SIZE(opt_bh_values) - 1,
-                               numMatches,
-                               matches);
+  buf_T *buf = args->os_buf;
+  const char *errmsg = validate_str_generic(args);
+  if (errmsg != NULL) {
+    return errmsg;
+  }
+  // The global value does not change the target buffer's type.
+  if (!(args->os_flags & OPT_GLOBAL)
+      && (buf->terminal != NULL) != (args->os_newval.data.string.data[0] == 't')) {
+    return e_invarg;
+  }
+  return NULL;
 }
 
 /// The 'buftype' option is changed.
 const char *did_set_buftype(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  win_T *win = (win_T *)args->os_win;
-  // When 'buftype' is set, check for valid value.
-  if ((buf->terminal && buf->b_p_bt[0] != 't')
-      || (!buf->terminal && buf->b_p_bt[0] == 't')
-      || check_opt_strings(buf->b_p_bt, opt_bt_values, false) != OK) {
-    return e_invarg;
+  buf_T *buf = args->os_buf;
+  win_T *win = args->os_win;
+  // buftype=prompt:
+  if (buf->b_p_bt[0] == 'p') {
+    // Set default value for 'comments'
+    set_option_direct(kOptComments, STATIC_CSTR_AS_OBJ(""), OPT_LOCAL, SID_NONE);
+    // set the prompt start position to lastline.
+    pos_T next_prompt = { .lnum = buf->b_ml.ml_line_count, .col = buf->b_prompt_start.mark.col,
+                          .coladd = 0 };
+    RESET_FMARK(&buf->b_prompt_start, next_prompt, 0, ((fmarkv_T)INIT_FMARKV));
   }
   if (win->w_status_height || global_stl_height()) {
     win->w_redr_status = true;
@@ -715,33 +753,16 @@ const char *did_set_buftype(optset_T *args)
   return NULL;
 }
 
-int expand_set_buftype(optexpand_T *args, int *numMatches, char ***matches)
+const char *validate_chars_option(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_bt_values,
-                               ARRAY_SIZE(opt_bt_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'casemap' option is changed.
-const char *did_set_casemap(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_cmp, opt_cmp_values, &cmp_flags, true);
-}
-
-int expand_set_casemap(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_cmp_values,
-                               ARRAY_SIZE(opt_cmp_values) - 1,
-                               numMatches,
-                               matches);
+  return set_chars_option(args->os_win, args->os_newval.data.string.data,
+                          args->os_idx == kOptListchars ? kListchars : kFillchars,
+                          false, args->os_errbuf);
 }
 
 /// The global 'listchars' or 'fillchars' option is changed.
 static const char *did_set_global_chars_option(win_T *win, char *val, CharsOption what,
-                                               int opt_flags, char *errbuf, size_t errbuflen)
+                                               int opt_flags, const CharBuf *errbuf)
 {
   const char *errmsg = NULL;
   char **local_ptr = (what == kListchars) ? &win->w_p_lcs : &win->w_p_fcs;
@@ -749,8 +770,7 @@ static const char *did_set_global_chars_option(win_T *win, char *val, CharsOptio
   // only apply the global value to "win" when it does not have a
   // local value
   errmsg = set_chars_option(win, val, what,
-                            **local_ptr == NUL || !(opt_flags & OPT_GLOBAL),
-                            errbuf, errbuflen);
+                            **local_ptr == NUL || !(opt_flags & OPT_GLOBAL), errbuf);
   if (errmsg != NULL) {
     return errmsg;
   }
@@ -768,7 +788,7 @@ static const char *did_set_global_chars_option(win_T *win, char *val, CharsOptio
     // here, so ignore the return value.
     char *opt = (what == kListchars) ? wp->w_p_lcs : wp->w_p_fcs;
     if (*opt == NUL) {
-      set_chars_option(wp, opt, what, true, errbuf, errbuflen);
+      set_chars_option(wp, opt, what, true, errbuf);
     }
   }
 
@@ -780,22 +800,18 @@ static const char *did_set_global_chars_option(win_T *win, char *val, CharsOptio
 /// The 'fillchars' option or the 'listchars' option is changed.
 const char *did_set_chars_option(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   char **varp = (char **)args->os_varp;
   const char *errmsg = NULL;
 
   if (varp == &p_lcs) {      // global 'listchars'
-    errmsg = did_set_global_chars_option(win, *varp, kListchars, args->os_flags,
-                                         args->os_errbuf, args->os_errbuflen);
+    errmsg = did_set_global_chars_option(win, *varp, kListchars, args->os_flags, args->os_errbuf);
   } else if (varp == &p_fcs) {  // global 'fillchars'
-    errmsg = did_set_global_chars_option(win, *varp, kFillchars, args->os_flags,
-                                         args->os_errbuf, args->os_errbuflen);
+    errmsg = did_set_global_chars_option(win, *varp, kFillchars, args->os_flags, args->os_errbuf);
   } else if (varp == &win->w_p_lcs) {  // local 'listchars'
-    errmsg = set_chars_option(win, *varp, kListchars, true,
-                              args->os_errbuf, args->os_errbuflen);
+    errmsg = set_chars_option(win, *varp, kListchars, true, args->os_errbuf);
   } else if (varp == &win->w_p_fcs) {  // local 'fillchars'
-    errmsg = set_chars_option(win, *varp, kFillchars, true,
-                              args->os_errbuf, args->os_errbuflen);
+    errmsg = set_chars_option(win, *varp, kFillchars, true, args->os_errbuf);
   }
 
   return errmsg;
@@ -815,46 +831,35 @@ int expand_set_chars_option(optexpand_T *args, int *numMatches, char ***matches)
 /// The 'cinoptions' option is changed.
 const char *did_set_cinoptions(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
+  buf_T *buf = args->os_buf;
   // TODO(vim): recognize errors
   parse_cino(buf);
 
   return NULL;
 }
 
-/// The 'clipboard' option is changed.
-const char *did_set_clipboard(optset_T *args FUNC_ATTR_UNUSED)
+const char *validate_colorcolumn(optset_T *args)
 {
-  return did_set_opt_flags(p_cb, opt_cb_values, &cb_flags, true);
-}
-
-int expand_set_clipboard(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_cb_values,
-                               ARRAY_SIZE(opt_cb_values) - 1,
-                               numMatches,
-                               matches);
+  return check_colorcolumn(args->os_newval.data.string.data, NULL);
 }
 
 /// The 'colorcolumn' option is changed.
 const char *did_set_colorcolumn(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   char **varp = (char **)args->os_varp;
   return check_colorcolumn(*varp, varp == &win->w_p_cc ? win : NULL);
 }
 
-/// The 'comments' option is changed.
-const char *did_set_comments(optset_T *args)
+/// Validate the 'comments' option.
+const char *validate_comments(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-  char *errmsg = NULL;
-  for (char *s = *varp; *s;) {
+  const char *errmsg = NULL;
+  for (char *s = args->os_newval.data.string.data; *s;) {
     while (*s && *s != ':') {
       if (vim_strchr(COM_ALL, (uint8_t)(*s)) == NULL
           && !ascii_isdigit(*s) && *s != '-') {
-        errmsg = illegal_char(args->os_errbuf, args->os_errbuflen, (uint8_t)(*s));
+        errmsg = illegal_char(args->os_errbuf, (uint8_t)(*s));
         break;
       }
       s++;
@@ -878,114 +883,128 @@ const char *did_set_comments(optset_T *args)
   return errmsg;
 }
 
-/// The 'commentstring' option is changed.
-const char *did_set_commentstring(optset_T *args)
+/// Validate the 'commentstring' option.
+const char *validate_commentstring(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
+  char *value = args->os_newval.data.string.data;
+  return *value == NUL || strstr(value, "%s") != NULL
+         ? NULL : N_("E537: 'commentstring' must be empty or contain %s");
+}
 
-  if (**varp != NUL && strstr(*varp, "%s") == NULL) {
-    return N_("E537: 'commentstring' must be empty or contain %s");
+/// Validate the 'complete' option.
+const char *validate_complete(optset_T *args)
+{
+  char buffer[LSIZE];
+  uint8_t char_before = NUL;
+
+  for (char *p = args->os_newval.data.string.data; *p;) {
+    memset(buffer, 0, LSIZE);
+    char *buf_ptr = buffer;
+    int escape = 0;
+
+    // Extract substring while handling escaped commas
+    while (*p && (*p != ',' || escape) && buf_ptr < (buffer + LSIZE - 1)) {
+      if (*p == '\\' && *(p + 1) == ',') {
+        escape = 1;  // Mark escape mode
+        p++;         // Skip '\'
+      } else {
+        escape = 0;
+        *buf_ptr++ = *p;
+      }
+      p++;
+    }
+    *buf_ptr = NUL;
+
+    if (vim_strchr(".wbuksid]tUfFo", (uint8_t)(*buffer)) == NULL) {
+      return illegal_char(args->os_errbuf, (uint8_t)(*buffer));
+    }
+
+    if (vim_strchr("ksF", (uint8_t)(*buffer)) == NULL && *(buffer + 1) != NUL
+        && *(buffer + 1) != '^') {
+      char_before = (uint8_t)(*buffer);
+    } else {
+      char *t;
+      // Test for a number after '^'
+      if ((t = vim_strchr(buffer, '^')) != NULL) {
+        *t++ = NUL;
+        if (!*t) {
+          char_before = '^';
+        } else {
+          for (; *t; t++) {
+            if (!ascii_isdigit(*t)) {
+              char_before = '^';
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (char_before != NUL) {
+      return opt_error(args->os_errbuf, e_illegal_character_after_chr, char_before);
+    }
+    // Skip comma and spaces
+    while (*p == ',' || *p == ' ') {
+      p++;
+    }
   }
+
   return NULL;
 }
 
 /// The 'complete' option is changed.
 const char *did_set_complete(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-
-  // check if it is a valid value for 'complete' -- Acevedo
-  for (char *s = *varp; *s;) {
-    while (*s == ',' || *s == ' ') {
-      s++;
-    }
-    if (!*s) {
-      break;
-    }
-    if (vim_strchr(".wbuksid]tUf", (uint8_t)(*s)) == NULL) {
-      return illegal_char(args->os_errbuf, args->os_errbuflen, (uint8_t)(*s));
-    }
-    if (*++s != NUL && *s != ',' && *s != ' ') {
-      if (s[-1] == 'k' || s[-1] == 's') {
-        // skip optional filename after 'k' and 's'
-        while (*s && *s != ',' && *s != ' ') {
-          if (*s == '\\' && s[1] != NUL) {
-            s++;
-          }
-          s++;
-        }
-      } else {
-        if (args->os_errbuf != NULL) {
-          vim_snprintf(args->os_errbuf, args->os_errbuflen,
-                       _("E535: Illegal character after <%c>"),
-                       *--s);
-          return args->os_errbuf;
-        }
-        return "";
-      }
-    }
+  if (set_cpt_callbacks(args) != OK) {
+    return opt_error(args->os_errbuf, e_illegal_character_after_chr, 'F');
   }
   return NULL;
 }
 
-int expand_set_complete(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate 'completeitemalign' and prepare its column order.
+const char *validate_completeitemalign(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_cpt_values,
-                               ARRAY_SIZE(opt_cpt_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'completeitemalign' option is changed.
-const char *did_set_completeitemalign(optset_T *args)
-{
-  char *p = p_cia;
+  char *p = args->os_newval.data.string.data;
   unsigned new_cia_flags = 0;
   bool seen[3] = { false, false, false };
   int count = 0;
   char buf[10];
   while (*p) {
     copy_option_part(&p, buf, sizeof(buf), ",");
-    if (count >= 3) {
-      return e_invarg;
-    }
+    cpitem_T item;
     if (strequal(buf, "abbr")) {
-      if (seen[CPT_ABBR]) {
-        return e_invarg;
-      }
-      new_cia_flags = new_cia_flags * 10 + CPT_ABBR;
-      seen[CPT_ABBR] = true;
-      count++;
+      item = CPT_ABBR;
     } else if (strequal(buf, "kind")) {
-      if (seen[CPT_KIND]) {
-        return e_invarg;
-      }
-      new_cia_flags = new_cia_flags * 10 + CPT_KIND;
-      seen[CPT_KIND] = true;
-      count++;
+      item = CPT_KIND;
     } else if (strequal(buf, "menu")) {
-      if (seen[CPT_MENU]) {
-        return e_invarg;
-      }
-      new_cia_flags = new_cia_flags * 10 + CPT_MENU;
-      seen[CPT_MENU] = true;
-      count++;
+      item = CPT_MENU;
     } else {
       return e_invarg;
     }
+    if (seen[item]) {
+      return e_invarg;
+    }
+    new_cia_flags = new_cia_flags * 10 + item;
+    seen[item] = true;
+    count++;
   }
-  if (new_cia_flags == 0 || count != 3) {
+  if (count != 3) {
     return e_invarg;
   }
-  cia_flags = new_cia_flags;
+  args->os_prep.flags = new_cia_flags;
+  return NULL;
+}
+
+/// The 'completeitemalign' option is changed.
+const char *did_set_completeitemalign(optset_T *args)
+{
+  cia_flags = args->os_prep.flags;
   return NULL;
 }
 
 /// The 'completeopt' option is changed.
 const char *did_set_completeopt(optset_T *args FUNC_ATTR_UNUSED)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
+  buf_T *buf = args->os_buf;
   char *cot = p_cot;
   unsigned *flags = &cot_flags;
 
@@ -997,54 +1016,26 @@ const char *did_set_completeopt(optset_T *args FUNC_ATTR_UNUSED)
     buf->b_cot_flags = 0;
   }
 
-  if (check_opt_strings(cot, opt_cot_values, true) != OK) {
-    return e_invarg;
-  }
-
-  if (opt_strings_flags(cot, opt_cot_values, flags, true) != OK) {
-    return e_invarg;
-  }
-
-  return NULL;
-}
-
-int expand_set_completeopt(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_cot_values,
-                               ARRAY_SIZE(opt_cot_values) - 1,
-                               numMatches,
-                               matches);
+  return opt_strings_flags(cot, opt_cot_values, flags, true, args->os_errbuf);
 }
 
 #ifdef BACKSLASH_IN_FILENAME
 /// The 'completeslash' option is changed.
 const char *did_set_completeslash(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  if (check_opt_strings(p_csl, opt_csl_values, false) != OK
-      || check_opt_strings(buf->b_p_csl, opt_csl_values, false) != OK) {
-    return e_invarg;
+  buf_T *buf = args->os_buf;
+  const char *errmsg = opt_strings_flags(p_csl, opt_csl_values, NULL, false, args->os_errbuf);
+  if (errmsg != NULL) {
+    return errmsg;
   }
-  return NULL;
-}
-
-int expand_set_completeslash(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_csl_values,
-                               ARRAY_SIZE(opt_csl_values) - 1,
-                               numMatches,
-                               matches);
+  return opt_strings_flags(buf->b_p_csl, opt_csl_values, NULL, false, args->os_errbuf);
 }
 #endif
 
-/// The 'concealcursor' option is changed.
-const char *did_set_concealcursor(optset_T *args)
+/// Validate the 'concealcursor' option.
+const char *validate_concealcursor(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-
-  return did_set_option_listflag(*varp, COCU_ALL, args->os_errbuf, args->os_errbuflen);
+  return check_option_listflag(args->os_newval.data.string.data, COCU_ALL, args->os_errbuf);
 }
 
 int expand_set_concealcursor(optexpand_T *args, int *numMatches, char ***matches)
@@ -1052,12 +1043,10 @@ int expand_set_concealcursor(optexpand_T *args, int *numMatches, char ***matches
   return expand_set_opt_listflag(args, COCU_ALL, numMatches, matches);
 }
 
-/// The 'cpoptions' option is changed.
-const char *did_set_cpoptions(optset_T *args)
+/// Validate the 'cpoptions' option.
+const char *validate_cpoptions(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-
-  return did_set_option_listflag(*varp, CPO_VI, args->os_errbuf, args->os_errbuflen);
+  return check_option_listflag(args->os_newval.data.string.data, CPO_VI, args->os_errbuf);
 }
 
 int expand_set_cpoptions(optexpand_T *args, int *numMatches, char ***matches)
@@ -1065,51 +1054,40 @@ int expand_set_cpoptions(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_listflag(args, CPO_VI, numMatches, matches);
 }
 
+const char *validate_cursorlineopt(optset_T *args)
+{
+  char *value = args->os_newval.data.string.data;
+  if (*value == NUL || fill_culopt_flags(value, &args->os_prep.flags) != OK) {
+    return e_invarg;
+  }
+  return NULL;
+}
+
 /// The 'cursorlineopt' option is changed.
 const char *did_set_cursorlineopt(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  char **varp = (char **)args->os_varp;
+  if (args->os_flags & OPT_GLOBAL) {
+    return NULL;  // A global assignment must not change the current window's flags.
+  }
+  win_T *win = args->os_win;
+  win->w_p_culopt_flags = (uint8_t)args->os_prep.flags;
+  return NULL;
+}
 
-  // This could be changed to use opt_strings_flags() instead.
-  if (**varp == NUL || fill_culopt_flags(*varp, win) != OK) {
+/// The 'diffanchors' option is changed.
+const char *did_set_diffanchors(optset_T *args)
+{
+  if (diffanchors_changed(args->os_flags & OPT_LOCAL) == FAIL) {
     return e_invarg;
   }
 
   return NULL;
-}
-
-int expand_set_cursorlineopt(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_culopt_values,
-                               ARRAY_SIZE(opt_culopt_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'debug' option is changed.
-const char *did_set_debug(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_debug, opt_debug_values, false);
-}
-
-int expand_set_debug(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_debug_values,
-                               ARRAY_SIZE(opt_debug_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// The 'diffopt' option is changed.
 const char *did_set_diffopt(optset_T *args FUNC_ATTR_UNUSED)
 {
-  if (diffopt_changed() == FAIL) {
-    return e_invarg;
-  }
-  return NULL;
+  return diffopt_changed() == FAIL ? e_invarg : NULL;
 }
 
 int expand_set_diffopt(optexpand_T *args, int *numMatches, char ***matches)
@@ -1117,98 +1095,84 @@ int expand_set_diffopt(optexpand_T *args, int *numMatches, char ***matches)
   expand_T *xp = args->oe_xp;
 
   if (xp->xp_pattern > args->oe_set_arg && *(xp->xp_pattern - 1) == ':') {
-    // Within "algorithm:", we have a subgroup of possible options.
-    const size_t algo_len = strlen("algorithm:");
-    if (xp->xp_pattern - args->oe_set_arg >= (int)algo_len
-        && strncmp(xp->xp_pattern - algo_len, "algorithm:", algo_len) == 0) {
+    if (completing_value_for_subopt(args, "algorithm")) {
       return expand_set_opt_string(args,
                                    opt_dip_algorithm_values,
                                    ARRAY_SIZE(opt_dip_algorithm_values) - 1,
                                    numMatches,
                                    matches);
     }
+    if (completing_value_for_subopt(args, "inline")) {
+      return expand_set_opt_string(args,
+                                   opt_dip_inline_values,
+                                   ARRAY_SIZE(opt_dip_inline_values) - 1,
+                                   numMatches,
+                                   matches);
+    }
     return FAIL;
   }
 
-  return expand_set_opt_string(args,
-                               opt_dip_values,
-                               ARRAY_SIZE(opt_dip_values) - 1,
-                               numMatches,
-                               matches);
+  return expand_set_str_generic(args, numMatches, matches);
 }
 
 /// The 'display' option is changed.
-const char *did_set_display(optset_T *args FUNC_ATTR_UNUSED)
+const char *did_set_display(optset_T *args)
 {
-  if (opt_strings_flags(p_dy, opt_dy_values, &dy_flags, true) != OK) {
-    return e_invarg;
+  const char *errmsg = did_set_str_generic(args);
+  if (errmsg != NULL) {
+    return errmsg;
   }
-  init_chartab();
+  dy_escape_width = ((dy_flags & kOptDyFlagUhex) ? 4 : 2);
   msg_grid_validate();
   return NULL;
 }
 
-int expand_set_display(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate and canonize 'encoding', 'fileencoding' or 'makeencoding'.
+const char *validate_encoding(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_dy_values,
-                               ARRAY_SIZE(opt_dy_values) - 1,
-                               numMatches,
-                               matches);
-}
+  if (args->os_idx == kOptFileencoding) {
+    buf_T *buf = args->os_buf;
+    if (!MODIFIABLE(buf) && args->os_flags != OPT_GLOBAL) {
+      return e_modifiable;
+    }
 
-/// The 'eadirection' option is changed.
-const char *did_set_eadirection(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_ead, opt_ead_values, false);
-}
+    if (vim_strchr(args->os_newval.data.string.data, ',') != NULL) {
+      // No comma allowed in 'fileencoding'; catches confusing it
+      // with 'fileencodings'.
+      return e_invarg;
+    }
+  }
 
-int expand_set_eadirection(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_ead_values,
-                               ARRAY_SIZE(opt_ead_values) - 1,
-                               numMatches,
-                               matches);
+  char *value = enc_canonize(args->os_newval.data.string.data);
+  args->os_prep.ptr = value;
+  args->os_prep_free = xfree;
+  // Only encoding=utf-8 is allowed, including aliases such as "utf8".
+  if (args->os_idx == kOptEncoding && strcmp(value, "utf-8") != 0) {
+    return e_unsupportedoption;
+  }
+  return NULL;
 }
 
 /// One of the 'encoding', 'fileencoding' or 'makeencoding'
 /// options is changed.
 const char *did_set_encoding(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
+  buf_T *buf = args->os_buf;
   char **varp = (char **)args->os_varp;
-  int opt_flags = args->os_flags;
-  // Get the global option to compare with, otherwise we would have to check
-  // two values for all local options.
-  char **gvarp = (char **)get_option_varp_scope_from(args->os_idx, OPT_GLOBAL, buf, NULL);
-
-  if (gvarp == &p_fenc) {
-    if (!MODIFIABLE(buf) && opt_flags != OPT_GLOBAL) {
-      return e_modifiable;
-    }
-
-    if (vim_strchr(*varp, ',') != NULL) {
-      // No comma allowed in 'fileencoding'; catches confusing it
-      // with 'fileencodings'.
-      return e_invarg;
-    }
-
+  if (args->os_idx == kOptFileencoding) {
     // May show a "+" in the title now.
     redraw_titles();
     // Add 'fileencoding' to the swap file.
     ml_setflags(buf);
   }
 
-  // canonize the value, so that strcmp() can be used on it
-  char *p = enc_canonize(*varp);
-  xfree(*varp);
-  *varp = p;
+  // Unsetting a local value skips validation; the empty string is already canonical.
+  if (args->os_prep.ptr != NULL) {
+    xfree(*varp);
+    *varp = args->os_prep.ptr;
+    args->os_prep.ptr = NULL;
+  }
   if (varp == &p_enc) {
-    // only encoding=utf-8 allowed
-    if (strcmp(p_enc, "utf-8") != 0) {
-      return e_unsupportedoption;
-    }
     spell_reload();
   }
   return NULL;
@@ -1219,42 +1183,56 @@ int expand_set_encoding(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_generic(args, get_encoding_name, numMatches, matches);
 }
 
-/// The 'eventignore' option is changed.
-const char *did_set_eventignore(optset_T *args FUNC_ATTR_UNUSED)
+/// Validate the 'eventignore'/'eventignorewin' option.
+const char *validate_eventignore(optset_T *args)
 {
-  if (check_ei() == FAIL) {
+  if (check_ei(args->os_newval.data.string.data, args->os_idx == kOptEventignorewin) == FAIL) {
     return e_invarg;
   }
   return NULL;
 }
 
+static bool expand_eiw = false;
+
 static char *get_eventignore_name(expand_T *xp, int idx)
 {
-  // 'eventignore' allows special keyword "all" in addition to
+  bool subtract = *xp->xp_pattern == '-';
+  // 'eventignore(win)' allows special keyword "all" in addition to
   // all event names.
-  if (idx == 0) {
+  if (!subtract && idx == 0) {
     return "all";
   }
-  return get_event_name_no_group(xp, idx - 1);
+
+  char *name = get_event_name_no_group(xp, idx - 1 + subtract, expand_eiw);
+  if (name == NULL) {
+    return NULL;
+  }
+
+  snprintf(IObuff, IOSIZE, "%s%s", subtract ? "-" : "", name);
+  return IObuff;
 }
 
 int expand_set_eventignore(optexpand_T *args, int *numMatches, char ***matches)
 {
+  expand_eiw = args->oe_varp != (char *)&p_ei;
   return expand_set_opt_generic(args, get_eventignore_name, numMatches, matches);
+}
+
+const char *validate_fileformat(optset_T *args)
+{
+  buf_T *buf = args->os_buf;
+  if (!(args->os_flags & OPT_GLOBAL) && !MODIFIABLE(buf)) {
+    return e_modifiable;
+  }
+  return validate_str_generic(args);
 }
 
 /// The 'fileformat' option is changed.
 const char *did_set_fileformat(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  char **varp = (char **)args->os_varp;
-  const char *oldval = args->os_oldval.string.data;
-  int opt_flags = args->os_flags;
-  if (!MODIFIABLE(buf) && !(opt_flags & OPT_GLOBAL)) {
-    return e_modifiable;
-  } else if (check_opt_strings(*varp, opt_ff_values, false) != OK) {
-    return e_invarg;
-  }
+  buf_T *buf = args->os_buf;
+  const char *oldval = args->os_oldval.data.string.data;
+
   redraw_titles();
   // update flag in swap file
   ml_setflags(buf);
@@ -1264,15 +1242,6 @@ const char *did_set_fileformat(optset_T *args)
     redraw_buf_later(buf, UPD_NOT_VALID);
   }
   return NULL;
-}
-
-int expand_set_fileformat(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_ff_values,
-                               ARRAY_SIZE(opt_ff_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// Function given to ExpandGeneric() to obtain the possible arguments of the
@@ -1286,10 +1255,10 @@ char *get_fileformat_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
   return (char *)opt_ff_values[idx];
 }
 
-/// The 'fileformats' option is changed.
-const char *did_set_fileformats(optset_T *args)
+/// Validate the 'filetype', 'syntax' or 'keymap' option.
+const char *validate_filetype(optset_T *args)
 {
-  return did_set_opt_strings(p_ffs, opt_ff_values, true);
+  return valid_filetype(args->os_newval.data.string.data) ? NULL : e_invarg;
 }
 
 /// The 'filetype' or the 'syntax' option is changed.
@@ -1297,11 +1266,7 @@ const char *did_set_filetype_or_syntax(optset_T *args)
 {
   char **varp = (char **)args->os_varp;
 
-  if (!valid_filetype(*varp)) {
-    return e_invarg;
-  }
-
-  args->os_value_changed = strcmp(args->os_oldval.string.data, *varp) != 0;
+  args->os_value_changed = strcmp(args->os_oldval.data.string.data, *varp) != 0;
 
   // Since we check the value, there is no need to set kOptFlagInsecure,
   // even when the value comes from a modeline.
@@ -1310,45 +1275,10 @@ const char *did_set_filetype_or_syntax(optset_T *args)
   return NULL;
 }
 
-/// The 'foldclose' option is changed.
-const char *did_set_foldclose(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_fcl, opt_fcl_values, true);
-}
-
-int expand_set_foldclose(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_fcl_values,
-                               ARRAY_SIZE(opt_fcl_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'foldcolumn' option is changed.
-const char *did_set_foldcolumn(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-  if (**varp == NUL || check_opt_strings(*varp, opt_fdc_values, false) != OK) {
-    return e_invarg;
-  }
-  return NULL;
-}
-
-int expand_set_foldcolumn(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_fdc_values,
-                               ARRAY_SIZE(opt_fdc_values) - 1,
-                               numMatches,
-                               matches);
-}
-
 /// The 'foldexpr' option is changed.
 const char *did_set_foldexpr(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  did_set_optexpr(args);
+  win_T *win = args->os_win;
   if (foldmethodIsExpr(win)) {
     foldUpdateAll(win);
   }
@@ -1358,28 +1288,28 @@ const char *did_set_foldexpr(optset_T *args)
 /// The 'foldignore' option is changed.
 const char *did_set_foldignore(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   if (foldmethodIsIndent(win)) {
     foldUpdateAll(win);
   }
   return NULL;
 }
 
-/// The 'foldmarker' option is changed.
-const char *did_set_foldmarker(optset_T *args)
+/// Validate the 'foldmarker' option.
+const char *validate_foldmarker(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  char **varp = (char **)args->os_varp;
-  char *p = vim_strchr(*varp, ',');
-
+  char *value = args->os_newval.data.string.data;
+  const char *p = vim_strchr(value, ',');
   if (p == NULL) {
     return e_comma_required;
   }
+  return p == value || p[1] == NUL ? e_invarg : NULL;
+}
 
-  if (p == *varp || p[1] == NUL) {
-    return e_invarg;
-  }
-
+/// The 'foldmarker' option is changed.
+const char *did_set_foldmarker(optset_T *args)
+{
+  win_T *win = args->os_win;
   if (foldmethodIsMarker(win)) {
     foldUpdateAll(win);
   }
@@ -1390,11 +1320,7 @@ const char *did_set_foldmarker(optset_T *args)
 /// The 'foldmethod' option is changed.
 const char *did_set_foldmethod(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  char **varp = (char **)args->os_varp;
-  if (check_opt_strings(*varp, opt_fdm_values, false) != OK || **varp == NUL) {
-    return e_invarg;
-  }
+  win_T *win = args->os_win;
   foldUpdateAll(win);
   if (foldmethodIsDiff(win)) {
     newFoldLevel();
@@ -1402,36 +1328,10 @@ const char *did_set_foldmethod(optset_T *args)
   return NULL;
 }
 
-int expand_set_foldmethod(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'formatoptions' option.
+const char *validate_formatoptions(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_fdm_values,
-                               ARRAY_SIZE(opt_fdm_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'foldopen' option is changed.
-const char *did_set_foldopen(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_fdo, opt_fdo_values, &fdo_flags, true);
-}
-
-int expand_set_foldopen(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_fdo_values,
-                               ARRAY_SIZE(opt_fdo_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'formatoptions' option is changed.
-const char *did_set_formatoptions(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  return did_set_option_listflag(*varp, FO_ALL, args->os_errbuf, args->os_errbuflen);
+  return check_option_listflag(args->os_newval.data.string.data, FO_ALL, args->os_errbuf);
 }
 
 int expand_set_formatoptions(optexpand_T *args, int *numMatches, char ***matches)
@@ -1446,7 +1346,7 @@ const char *did_set_guicursor(optset_T *args FUNC_ATTR_UNUSED)
   if (errmsg != NULL) {
     return errmsg;
   }
-  if (VIsual_active) {
+  if (Visual.active) {
     // In Visual mode cursor may be drawn differently.
     redrawWinline(curwin, curwin->w_cursor.lnum);
   }
@@ -1466,11 +1366,11 @@ const char *did_set_helpfile(optset_T *args FUNC_ATTR_UNUSED)
   return NULL;
 }
 
-/// The 'helplang' option is changed.
-const char *did_set_helplang(optset_T *args FUNC_ATTR_UNUSED)
+/// Validate the 'helplang' option.
+const char *validate_helplang(optset_T *args)
 {
   // Check for "", "ab", "ab,cd", etc.
-  for (char *s = p_hlg; *s != NUL; s += 3) {
+  for (char *s = args->os_newval.data.string.data; *s != NUL; s += 3) {
     if (s[1] == NUL || ((s[2] != ',' || s[3] == NUL) && s[2] != NUL)) {
       return e_invarg;
     }
@@ -1481,12 +1381,10 @@ const char *did_set_helplang(optset_T *args FUNC_ATTR_UNUSED)
   return NULL;
 }
 
-/// The 'highlight' option is changed.
-const char *did_set_highlight(optset_T *args)
+/// Validate the 'highlight' option.
+const char *validate_highlight(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-
-  if (strcmp(*varp, HIGHLIGHT_INIT) != 0) {
+  if (strcmp(args->os_newval.data.string.data, HIGHLIGHT_INIT) != 0) {
     return e_unsupportedoption;
   }
   return NULL;
@@ -1504,16 +1402,13 @@ const char *did_set_inccommand(optset_T *args FUNC_ATTR_UNUSED)
   if (cmdpreview) {
     return e_invarg;
   }
-  return did_set_opt_strings(p_icm, opt_icm_values, false);
+  return NULL;
 }
 
-int expand_set_inccommand(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'isident', 'iskeyword' or 'isfname' option.
+const char *validate_isopt(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_icm_values,
-                               ARRAY_SIZE(opt_icm_values) - 1,
-                               numMatches,
-                               matches);
+  return check_isopt(args->os_newval.data.string.data) == FAIL ? e_invarg : NULL;
 }
 
 /// The 'iskeyword' option is changed.
@@ -1521,12 +1416,12 @@ const char *did_set_iskeyword(optset_T *args)
 {
   char **varp = (char **)args->os_varp;
 
-  if (varp == &p_isk) {       // only check for global-value
-    if (check_isopt(*varp) == FAIL) {
-      return e_invarg;
+  // The global value only affects new buffers.
+  if (varp != &p_isk) {
+    buf_T *buf = args->os_buf;
+    if (buf_init_isk_chartab(buf) == FAIL) {
+      return e_invarg;    // error in value
     }
-  } else {                    // fallthrough for local-value
-    return did_set_isopt(args);
   }
 
   return NULL;
@@ -1536,42 +1431,21 @@ const char *did_set_iskeyword(optset_T *args)
 /// changed.
 const char *did_set_isopt(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  // 'isident', 'iskeyword', 'isprint' or 'isfname' option: refill g_chartab[]
-  // If the new option is invalid, use old value.
-  // 'lisp' option: refill g_chartab[] for '-' char
-  if (buf_init_chartab(buf, true) == FAIL) {
-    args->os_restore_chartab = true;  // need to restore it below
-    return e_invarg;                  // error in value
+  int res = FAIL;
+  if (args->os_varp == &p_isf) {
+    res = init_isf_chartab();
+  } else {
+    res = init_isi_chartab();
   }
-  return NULL;
-}
 
-/// The 'jumpoptions' option is changed.
-const char *did_set_jumpoptions(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_jop, opt_jop_values, &jop_flags, true);
-}
-
-int expand_set_jumpoptions(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_jop_values,
-                               ARRAY_SIZE(opt_jop_values) - 1,
-                               numMatches,
-                               matches);
+  return res == FAIL ? e_invarg : NULL;
 }
 
 /// The 'keymap' option has changed.
 const char *did_set_keymap(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  char **varp = (char **)args->os_varp;
+  buf_T *buf = args->os_buf;
   int opt_flags = args->os_flags;
-
-  if (!valid_filetype(*varp)) {
-    return e_invarg;
-  }
 
   int secure_save = secure;
 
@@ -1617,49 +1491,23 @@ const char *did_set_keymap(optset_T *args)
 /// The 'keymodel' option is changed.
 const char *did_set_keymodel(optset_T *args FUNC_ATTR_UNUSED)
 {
-  if (check_opt_strings(p_km, opt_km_values, true) != OK) {
-    return e_invarg;
-  }
   km_stopsel = (vim_strchr(p_km, 'o') != NULL);
   km_startsel = (vim_strchr(p_km, 'a') != NULL);
   return NULL;
 }
 
-int expand_set_keymodel(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'lispoptions' option.
+const char *validate_lispoptions(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_km_values,
-                               ARRAY_SIZE(opt_km_values) - 1,
-                               numMatches,
-                               matches);
+  char *value = args->os_newval.data.string.data;
+  return *value == NUL || strcmp(value, "expr:0") == 0 || strcmp(value, "expr:1") == 0
+         ? NULL : e_invarg;
 }
 
-/// The 'lispoptions' option is changed.
-const char *did_set_lispoptions(optset_T *args)
+/// Validate the 'matchpairs' option.
+const char *validate_matchpairs(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
-
-  if (**varp != NUL && strcmp(*varp, "expr:0") != 0 && strcmp(*varp, "expr:1") != 0) {
-    return e_invarg;
-  }
-  return NULL;
-}
-
-int expand_set_lispoptions(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_lop_values,
-                               ARRAY_SIZE(opt_lop_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'matchpairs' option is changed.
-const char *did_set_matchpairs(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  for (char *p = *varp; *p != NUL; p++) {
+  for (char *p = args->os_newval.data.string.data; *p != NUL; p++) {
     int x2 = -1;
     int x3 = -1;
 
@@ -1681,39 +1529,16 @@ const char *did_set_matchpairs(optset_T *args)
   return NULL;
 }
 
-/// Process the updated 'messagesopt' option value.
-const char *did_set_messagesopt(optset_T *args FUNC_ATTR_UNUSED)
+/// Validate the 'mkspellmem' option.
+const char *validate_mkspellmem(optset_T *args)
 {
-  if (messagesopt_changed() == FAIL) {
-    return e_invarg;
-  }
-  return NULL;
+  return spell_check_msm(args->os_newval.data.string.data, false) == OK ? NULL : e_invarg;
 }
 
-int expand_set_messagesopt(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'mouse' option.
+const char *validate_mouse(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_mopt_values,
-                               ARRAY_SIZE(opt_mopt_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'mkspellmem' option is changed.
-const char *did_set_mkspellmem(optset_T *args FUNC_ATTR_UNUSED)
-{
-  if (spell_check_msm() != OK) {
-    return e_invarg;
-  }
-  return NULL;
-}
-
-/// The 'mouse' option is changed.
-const char *did_set_mouse(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  return did_set_option_listflag(*varp, MOUSE_ALL, args->os_errbuf, args->os_errbuflen);
+  return check_option_listflag(args->os_newval.data.string.data, MOUSE_ALL, args->os_errbuf);
 }
 
 int expand_set_mouse(optexpand_T *args, int *numMatches, char ***matches)
@@ -1721,154 +1546,22 @@ int expand_set_mouse(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_listflag(args, MOUSE_ALL, numMatches, matches);
 }
 
-/// The 'mousemodel' option is changed.
-const char *did_set_mousemodel(optset_T *args FUNC_ATTR_UNUSED)
+/// Validate the 'mousescroll' option.
+/// @return error message, NULL if it's OK.
+const char *validate_mousescroll(optset_T *args)
 {
-  return did_set_opt_strings(p_mousem, opt_mousem_values, false);
-}
-
-int expand_set_mousemodel(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_mousem_values,
-                               ARRAY_SIZE(opt_mousem_values) - 1,
-                               numMatches,
-                               matches);
+  OptKeyDict_mousescroll *v = opt_keyset(args->os_newval.data.string.data, kOptMousescroll, NULL);
+  // At least one direction is required, even if its count is zero.
+  return HAS_KEY(v, mousescroll, hor) || HAS_KEY(v, mousescroll, ver) ? NULL : e_invarg;
 }
 
 /// Handle setting 'mousescroll'.
-/// @return error message, NULL if it's OK.
 const char *did_set_mousescroll(optset_T *args FUNC_ATTR_UNUSED)
 {
-  OptInt vertical = -1;
-  OptInt horizontal = -1;
-
-  char *string = p_mousescroll;
-
-  while (true) {
-    char *end = vim_strchr(string, ',');
-    size_t length = end ? (size_t)(end - string) : strlen(string);
-
-    // Both "ver:" and "hor:" are 4 bytes long.
-    // They should be followed by at least one digit.
-    if (length <= 4) {
-      return e_invarg;
-    }
-
-    OptInt *direction;
-
-    if (memcmp(string, "ver:", 4) == 0) {
-      direction = &vertical;
-    } else if (memcmp(string, "hor:", 4) == 0) {
-      direction = &horizontal;
-    } else {
-      return e_invarg;
-    }
-
-    // If the direction has already been set, this is a duplicate.
-    if (*direction != -1) {
-      return e_invarg;
-    }
-
-    // Verify that only digits follow the colon.
-    for (size_t i = 4; i < length; i++) {
-      if (!ascii_isdigit(string[i])) {
-        return N_("E5080: Digit expected");
-      }
-    }
-
-    string += 4;
-    *direction = getdigits_int(&string, false, -1);
-
-    // Num options are generally kept within the signed int range.
-    // We know this number won't be negative because we've already checked for
-    // a minus sign. We'll allow 0 as a means of disabling mouse scrolling.
-    if (*direction == -1) {
-      return e_invarg;
-    }
-
-    if (!end) {
-      break;
-    }
-
-    string = end + 1;
-  }
-
-  // If a direction wasn't set, fallback to the default value.
-  p_mousescroll_vert = (vertical == -1) ? MOUSESCROLL_VERT_DFLT : vertical;
-  p_mousescroll_hor = (horizontal == -1) ? MOUSESCROLL_HOR_DFLT : horizontal;
-
+  OptKeyDict_mousescroll *v = opt_keyset(p_mousescroll, kOptMousescroll, NULL);
+  p_mousescroll_hor = HAS_KEY(v, mousescroll, hor) ? (int)v->hor : MOUSESCROLL_HOR_DFLT;
+  p_mousescroll_vert = HAS_KEY(v, mousescroll, ver) ? (int)v->ver : MOUSESCROLL_VERT_DFLT;
   return NULL;
-}
-
-int expand_set_mousescroll(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_mousescroll_values,
-                               ARRAY_SIZE(opt_mousescroll_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'nrformats' option is changed.
-const char *did_set_nrformats(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  return did_set_opt_strings(*varp, opt_nf_values, true);
-}
-
-int expand_set_nrformats(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_nf_values,
-                               ARRAY_SIZE(opt_nf_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// One of the '*expr' options is changed:, 'diffexpr', 'foldexpr', 'foldtext',
-/// 'formatexpr', 'includeexpr', 'indentexpr', 'patchexpr' and 'charconvert'.
-const char *did_set_optexpr(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  // If the option value starts with <SID> or s:, then replace that with
-  // the script identifier.
-  char *name = get_scriptlocal_funcname(*varp);
-  if (name != NULL) {
-    free_string_option(*varp);
-    *varp = name;
-  }
-  return NULL;
-}
-
-/// The 'redrawdebug' option is changed.
-const char *did_set_redrawdebug(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_rdb, opt_rdb_values, &rdb_flags, true);
-}
-
-/// The 'rightleftcmd' option is changed.
-const char *did_set_rightleftcmd(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
-  // Currently only "search" is a supported value.
-  if (**varp != NUL && strcmp(*varp, "search") != 0) {
-    return e_invarg;
-  }
-
-  return NULL;
-}
-
-int expand_set_rightleftcmd(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_rlc_values,
-                               ARRAY_SIZE(opt_rlc_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// The 'rulerformat' option is changed.
@@ -1877,91 +1570,44 @@ const char *did_set_rulerformat(optset_T *args)
   return did_set_statustabline_rulerformat(args, true, false);
 }
 
-/// The 'scrollopt' option is changed.
-const char *did_set_scrollopt(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_sbo, opt_sbo_values, true);
-}
-
-int expand_set_scrollopt(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_sbo_values,
-                               ARRAY_SIZE(opt_sbo_values) - 1,
-                               numMatches,
-                               matches);
-}
-
 /// The 'selection' option is changed.
 const char *did_set_selection(optset_T *args FUNC_ATTR_UNUSED)
 {
-  if (*p_sel == NUL || check_opt_strings(p_sel, opt_sel_values, false) != OK) {
-    return e_invarg;
-  }
-  if (VIsual_active) {
+  if (Visual.active) {
     // Visual selection may be drawn differently.
     redraw_curbuf_later(UPD_INVERTED);
   }
   return NULL;
 }
 
-int expand_set_selection(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'sessionoptions' option.
+const char *validate_sessionoptions(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_sel_values,
-                               ARRAY_SIZE(opt_sel_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'selectmode' option is changed.
-const char *did_set_selectmode(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_slm, opt_slm_values, true);
-}
-
-int expand_set_selectmode(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_slm_values,
-                               ARRAY_SIZE(opt_slm_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'sessionoptions' option is changed.
-const char *did_set_sessionoptions(optset_T *args)
-{
-  if (opt_strings_flags(p_ssop, opt_ssop_values, &ssop_flags, true) != OK) {
-    return e_invarg;
+  unsigned flags;
+  const char *errmsg = opt_strings_flags(args->os_newval.data.string.data, opt_ssop_values, &flags,
+                                         true, args->os_errbuf);
+  if (errmsg != NULL) {
+    return errmsg;
   }
-  if ((ssop_flags & kOptSsopFlagCurdir) && (ssop_flags & kOptSsopFlagSesdir)) {
-    // Don't allow both "sesdir" and "curdir".
-    const char *oldval = args->os_oldval.string.data;
-    opt_strings_flags(oldval, opt_ssop_values, &ssop_flags, true);
-    return e_invarg;
-  }
-  return NULL;
+  // Don't allow both "sesdir" and "curdir".
+  return (flags & kOptSsopFlagCurdir) && (flags & kOptSsopFlagSesdir) ? e_invarg : NULL;
 }
 
-int expand_set_sessionoptions(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'shada' option.
+const char *validate_shada(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_ssop_values,
-                               ARRAY_SIZE(opt_ssop_values) - 1,
-                               numMatches,
-                               matches);
-}
+  const CharBuf *errbuf = args->os_errbuf;
+  char *value = args->os_newval.data.string.data;
+  char *marks = NULL;
 
-const char *did_set_shada(optset_T *args)
-{
-  char *errbuf = args->os_errbuf;
-  size_t errbuflen = args->os_errbuflen;
-
-  for (char *s = p_shada; *s;) {
+  for (char *s = value; *s;) {
+    // Keep the first ' parameter, matching get_shada_parameter().
+    if (*s == '\'' && marks == NULL) {
+      marks = s + 1;
+    }
     // Check it's a valid character
     if (vim_strchr("!\"%'/:<@cfhnrs", (uint8_t)(*s)) == NULL) {
-      return illegal_char(errbuf, errbuflen, (uint8_t)(*s));
+      return illegal_char(errbuf, (uint8_t)(*s));
     }
     if (*s == 'n') {          // name is always last one
       break;
@@ -1977,10 +1623,8 @@ const char *did_set_shada(optset_T *args)
 
       if (!ascii_isdigit(*(s - 1))) {
         if (errbuf != NULL) {
-          vim_snprintf(errbuf, errbuflen,
-                       _("E526: Missing number after <%s>"),
-                       transchar_byte((uint8_t)(*(s - 1))));
-          return errbuf;
+          return opt_error(errbuf, N_("E526: Missing number after <%s>"),
+                           transchar_byte((uint8_t)(*(s - 1))));
         } else {
           return "";
         }
@@ -1996,18 +1640,40 @@ const char *did_set_shada(optset_T *args)
       }
     }
   }
-  if (*p_shada && get_shada_parameter('\'') < 0) {
+  if (*value && (marks == NULL || atoi(marks) < 0)) {
     return N_("E528: Must specify a ' value");
   }
   return NULL;
 }
 
-/// The 'shortmess' option is changed.
-const char *did_set_shortmess(optset_T *args)
+/// Validate 'shellpipe'/'shellredir' option.
+const char *validate_shellpipe_redir(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
+  bool seen = false;
 
-  return did_set_option_listflag(*varp, SHM_ALL, args->os_errbuf, args->os_errbuflen);
+  for (char *p = args->os_newval.data.string.data; *p != NUL; p++) {
+    if (*p != '%') {
+      continue;
+    }
+    if (p[1] == NUL) {
+      return e_invalid_format_string_single_percent_s;
+    }
+    if (p[1] == '%') {
+      p++;    // skip second %
+      continue;
+    }
+
+    if (p[1] == 's') {
+      if (seen) {
+        return e_invalid_format_string_single_percent_s;
+      }
+      seen = true;
+      p++;    // consume 's'
+      continue;
+    }
+    return e_invalid_format_string_single_percent_s;
+  }
+  return NULL;
 }
 
 int expand_set_shortmess(optexpand_T *args, int *numMatches, char ***matches)
@@ -2015,12 +1681,16 @@ int expand_set_shortmess(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_listflag(args, SHM_ALL, numMatches, matches);
 }
 
-/// The 'showbreak' option is changed.
-const char *did_set_showbreak(optset_T *args)
+/// Validate the 'shortmess' option.
+const char *validate_shortmess(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
+  return check_option_listflag(args->os_newval.data.string.data, SHM_ALL, args->os_errbuf);
+}
 
-  for (char *s = *varp; *s;) {
+/// Validate the 'showbreak' option.
+const char *validate_showbreak(optset_T *args)
+{
+  for (char *s = args->os_newval.data.string.data; *s;) {
     if (ptr2cells(s) != 1) {
       return e_showbreak_contains_unprintable_or_wide_character;
     }
@@ -2032,30 +1702,21 @@ const char *did_set_showbreak(optset_T *args)
 /// The 'showcmdloc' option is changed.
 const char *did_set_showcmdloc(optset_T *args FUNC_ATTR_UNUSED)
 {
-  const char *errmsg = did_set_opt_strings(p_sloc, opt_sloc_values, false);
-
-  if (errmsg == NULL) {
-    comp_col();
-  }
-
-  return errmsg;
+  comp_col();
+  return NULL;
 }
 
-int expand_set_showcmdloc(optexpand_T *args, int *numMatches, char ***matches)
+const char *validate_signcolumn(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_sloc_values,
-                               ARRAY_SIZE(opt_sloc_values) - 1,
-                               numMatches,
-                               matches);
+  return check_signcolumn(args->os_newval.data.string.data, NULL) == OK ? NULL : e_invarg;
 }
 
 /// The 'signcolumn' option is changed.
 const char *did_set_signcolumn(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   char **varp = (char **)args->os_varp;
-  const char *oldval = args->os_oldval.string.data;
+  const char *oldval = args->os_oldval.data.string.data;
   if (check_signcolumn(*varp, varp == &win->w_p_scl ? win : NULL) != OK) {
     return e_invarg;
   }
@@ -2067,107 +1728,138 @@ const char *did_set_signcolumn(optset_T *args)
   return NULL;
 }
 
-int expand_set_signcolumn(optexpand_T *args, int *numMatches, char ***matches)
+static void free_spellcap_prog(void *prog)
 {
-  return expand_set_opt_string(args,
-                               opt_scl_values,
-                               ARRAY_SIZE(opt_scl_values) - 1,
-                               numMatches,
-                               matches);
+  vim_regfree(prog);
+}
+
+/// Validate 'spellcapcheck' and prepare its regexp program.
+const char *validate_spellcapcheck(optset_T *args)
+{
+  regprog_T *prog = NULL;
+  const char *errmsg;
+  Error err = ERROR_INIT;
+  // Collect regexp errors even under :silent! or assert_fails().
+  int save_emsg_silent = emsg_silent;
+  bool save_suppress_errthrow = suppress_errthrow;
+  emsg_silent = 0;
+  suppress_errthrow = false;
+  TRY_WRAP(&err, {
+    errmsg = compile_cap_prog(args->os_newval.data.string.data, &prog);
+  });
+  emsg_silent = save_emsg_silent;
+  suppress_errthrow = save_suppress_errthrow;
+  args->os_prep.ptr = prog;
+  args->os_prep_free = free_spellcap_prog;
+  if (ERROR_SET(&err)) {
+    // The setter adds the command context; don't keep the exception's "Vim:" prefix.
+    const char *msg = strncmp(err.msg, "Vim:", 4) == 0 ? err.msg + 4 : err.msg;
+    errmsg = opt_error(args->os_errbuf, "%s", msg);
+    api_clear_error(&err);
+    return errmsg;
+  }
+  return errmsg;
 }
 
 /// The 'spellcapcheck' option is changed.
 const char *did_set_spellcapcheck(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
-  // When 'spellcapcheck' is set compile the regexp program.
-  return compile_cap_prog(win->w_s);
+  if (args->os_varp == &p_spc) {
+    return NULL;  // The global value only affects new buffers.
+  }
+  win_T *win = args->os_win;
+  vim_regfree(win->w_s->b_cap_prog);
+  win->w_s->b_cap_prog = args->os_prep.ptr;
+  args->os_prep.ptr = NULL;
+  return NULL;
+}
+
+/// Validate the 'spellfile' option.
+const char *validate_spellfile(optset_T *args)
+{
+  return valid_spellfile(args->os_newval.data.string.data) ? NULL : e_invarg;
 }
 
 /// The 'spellfile' option is changed.
-const char *did_set_spellfile(optset_T *args)
+const char *did_set_spellfile(optset_T *args FUNC_ATTR_UNUSED)
 {
-  char **varp = (char **)args->os_varp;
-
   // When there is a window for this buffer in which 'spell'
   // is set load the wordlists.
-  if (!valid_spellfile(*varp)) {
-    return e_invarg;
-  }
   return did_set_spell_option();
 }
 
-/// The 'spelllang' option is changed.
-const char *did_set_spelllang(optset_T *args)
+/// Validate the 'spelllang' option.
+const char *validate_spelllang(optset_T *args)
 {
-  char **varp = (char **)args->os_varp;
+  return valid_spelllang(args->os_newval.data.string.data) ? NULL : e_invarg;
+}
 
+/// The 'spelllang' option is changed.
+const char *did_set_spelllang(optset_T *args FUNC_ATTR_UNUSED)
+{
   // When there is a window for this buffer in which 'spell'
   // is set load the wordlists.
-  if (!valid_spelllang(*varp)) {
-    return e_invarg;
-  }
   return did_set_spell_option();
 }
 
 /// The 'spelloptions' option is changed.
 const char *did_set_spelloptions(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   int opt_flags = args->os_flags;
-  const char *val = args->os_newval.string.data;
+  const char *val = args->os_newval.data.string.data;
 
-  if (!(opt_flags & OPT_LOCAL)
-      && opt_strings_flags(val, opt_spo_values, &spo_flags, true) != OK) {
-    return e_invarg;
+  if (!(opt_flags & OPT_LOCAL)) {
+    const char *errmsg = opt_strings_flags(val, opt_spo_values, &spo_flags, true, args->os_errbuf);
+    if (errmsg != NULL) {
+      return errmsg;
+    }
   }
-  if (!(opt_flags & OPT_GLOBAL)
-      && opt_strings_flags(val, opt_spo_values, &win->w_s->b_p_spo_flags, true) != OK) {
-    return e_invarg;
+  if (!(opt_flags & OPT_GLOBAL)) {
+    const char *errmsg = opt_strings_flags(val, opt_spo_values, &win->w_s->b_p_spo_flags, true,
+                                           args->os_errbuf);
+    if (errmsg != NULL) {
+      return errmsg;
+    }
   }
   return NULL;
 }
 
-int expand_set_spelloptions(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'spellsuggest' option.
+const char *validate_spellsuggest(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_spo_values,
-                               ARRAY_SIZE(opt_spo_values) - 1,
-                               numMatches,
-                               matches);
+  int sps[2];  // Flags and suggestion limit.
+  if (spell_check_sps(args->os_newval.data.string.data, &sps[0], &sps[1]) != OK) {
+    return e_invarg;
+  }
+  args->os_prep.ptr = xmemdup(sps, sizeof(sps));
+  args->os_prep_free = xfree;
+  return NULL;
 }
 
 /// The 'spellsuggest' option is changed.
-const char *did_set_spellsuggest(optset_T *args FUNC_ATTR_UNUSED)
+const char *did_set_spellsuggest(optset_T *args)
 {
-  if (spell_check_sps() != OK) {
-    return e_invarg;
+  const int *sps = args->os_prep.ptr;
+  spell_apply_sps(sps[0], sps[1]);
+  return NULL;
+}
+
+const char *did_set_splitkeep(optset_T *args FUNC_ATTR_UNUSED)
+{
+  FOR_ALL_TAB_WINDOWS(tp, wp) {
+    wp->w_prev_height = wp->w_height;
+    wp->w_prev_winrow = wp->w_winrow;
   }
   return NULL;
 }
 
-int expand_set_spellsuggest(optexpand_T *args, int *numMatches, char ***matches)
+const char *validate_statustabline_rulerformat(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_sps_values,
-                               ARRAY_SIZE(opt_sps_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'splitkeep' option is changed.
-const char *did_set_splitkeep(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_strings(p_spk, opt_spk_values, false);
-}
-
-int expand_set_splitkeep(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_spk_values,
-                               ARRAY_SIZE(opt_spk_values) - 1,
-                               numMatches,
-                               matches);
+  char *value = args->os_newval.data.string.data;
+  // Check 'statusline', 'rulerformat', 'winbar', 'tabline' or 'statuscolumn' only if it
+  // doesn't start with "%!": those expressions are evaluated when drawing.
+  return value[0] == '%' && value[1] == '!' ? NULL : check_stl_option(value, args->os_errbuf);
 }
 
 /// The 'statuscolumn' option is changed.
@@ -2189,7 +1881,7 @@ const char *did_set_statusline(optset_T *args)
 static const char *did_set_statustabline_rulerformat(optset_T *args, bool rulerformat,
                                                      bool statuscolumn)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   char **varp = (char **)args->os_varp;
   if (rulerformat) {       // reset ru_wid first
     ru_wid = 0;
@@ -2197,62 +1889,39 @@ static const char *did_set_statustabline_rulerformat(optset_T *args, bool rulerf
     // reset 'statuscolumn' width
     win->w_nrwidth_line_count = 0;
   }
-  const char *errmsg = NULL;
   char *s = *varp;
-  if (rulerformat && *s == '%') {
+  bool is_stl = args->os_idx == kOptStatusline;
+
+  // reset global statusline/rulerformat option to default when it is being set to an empty string
+  if ((is_stl || rulerformat)
+      && ((args->os_flags & OPT_GLOBAL) || !(args->os_flags & OPT_LOCAL))
+      && s[0] == NUL) {
+    xfree(*varp);
+    Object def = get_option_default(args->os_idx, args->os_flags);
+    *varp = xstrdup(def.data.string.data);
+    optval_free_read(args->os_idx, def);
+    s = *varp;
+  }
+
+  // handle floating window statusline changes
+  if (is_stl && win && win->w_floating) {
+    win_config_float(win, win->w_config);
+  }
+
+  if (rulerformat && !ui_has(kUIMessages) && *s == '%') {
     // set ru_wid if 'ruf' starts with "%99("
     if (*++s == '-') {        // ignore a '-'
       s++;
     }
     int wid = getdigits_int(&s, true, 0);
-    if (wid && *s == '(' && (errmsg = check_stl_option(p_ruf)) == NULL) {
+    if (wid && *s == '(') {
       ru_wid = wid;
-    } else {
-      // Validate the flags in 'rulerformat' only if it doesn't point to
-      // a custom function ("%!" flag).
-      if ((*varp)[1] != '!') {
-        errmsg = check_stl_option(p_ruf);
-      }
     }
-  } else if (rulerformat || s[0] != '%' || s[1] != '!') {
-    // check 'statusline', 'winbar', 'tabline' or 'statuscolumn'
-    // only if it doesn't start with "%!"
-    errmsg = check_stl_option(s);
   }
-  if (rulerformat && errmsg == NULL) {
+  if (rulerformat) {
     comp_col();
   }
-  return errmsg;
-}
-
-/// The 'switchbuf' option is changed.
-const char *did_set_switchbuf(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_swb, opt_swb_values, &swb_flags, true);
-}
-
-int expand_set_switchbuf(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_swb_values,
-                               ARRAY_SIZE(opt_swb_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'tabclose' option is changed.
-const char *did_set_tabclose(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_tcl, opt_tcl_values, &tcl_flags, true);
-}
-
-int expand_set_tabclose(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_tcl_values,
-                               ARRAY_SIZE(opt_tcl_values) - 1,
-                               numMatches,
-                               matches);
+  return NULL;
 }
 
 /// The 'tabline' option is changed.
@@ -2264,7 +1933,7 @@ const char *did_set_tabline(optset_T *args)
 /// The 'tagcase' option is changed.
 const char *did_set_tagcase(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
+  buf_T *buf = args->os_buf;
   int opt_flags = args->os_flags;
 
   unsigned *flags;
@@ -2281,35 +1950,13 @@ const char *did_set_tagcase(optset_T *args)
   if ((opt_flags & OPT_LOCAL) && *p == NUL) {
     // make the local value empty: use the global value
     *flags = 0;
-  } else if (*p == NUL
-             || opt_strings_flags(p, opt_tc_values, flags, false) != OK) {
-    return e_invarg;
+  } else {
+    const char *errmsg = opt_strings_flags(p, opt_tc_values, flags, false, args->os_errbuf);
+    if (errmsg != NULL) {
+      return errmsg;
+    }
   }
   return NULL;
-}
-
-int expand_set_tagcase(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_tc_values,
-                               ARRAY_SIZE(opt_tc_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'termpastefilter' option is changed.
-const char *did_set_termpastefilter(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_tpf, opt_tpf_values, &tpf_flags, true);
-}
-
-int expand_set_termpastefilter(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_tpf_values,
-                               ARRAY_SIZE(opt_tpf_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// The 'titlestring' or the 'iconstring' option is changed.
@@ -2318,7 +1965,7 @@ static const char *did_set_titleiconstring(optset_T *args, int flagval)
   char **varp = (char **)args->os_varp;
 
   // NULL => statusline syntax
-  if (vim_strchr(*varp, '%') && check_stl_option(*varp) == NULL) {
+  if (vim_strchr(*varp, '%') && check_stl_option(*varp, NULL) == NULL) {
     stl_syntax |= flagval;
   } else {
     stl_syntax &= ~flagval;
@@ -2334,66 +1981,42 @@ const char *did_set_titlestring(optset_T *args)
   return did_set_titleiconstring(args, STL_IN_TITLE);
 }
 
-/// The 'varsofttabstop' option is changed.
-const char *did_set_varsofttabstop(optset_T *args)
+/// Validate 'vartabstop' or 'varsofttabstop' and prepare its tab widths.
+const char *validate_vartabstop(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  char **varp = (char **)args->os_varp;
-
-  if (!(*varp)[0] || ((*varp)[0] == '0' && !(*varp)[1])) {
-    XFREE_CLEAR(buf->b_p_vsts_array);
-    return NULL;
-  }
-
-  for (char *cp = *varp; *cp; cp++) {
+  char *value = args->os_newval.data.string.data;
+  for (char *cp = value; *cp; cp++) {
     if (ascii_isdigit(*cp)) {
       continue;
     }
-    if (*cp == ',' && cp > *varp && *(cp - 1) != ',') {
+    if (*cp == ',' && cp > value && *(cp - 1) != ',') {
       continue;
     }
     return e_invarg;
   }
 
-  colnr_T *oldarray = buf->b_p_vsts_array;
-  if (tabstop_set(*varp, &(buf->b_p_vsts_array))) {
-    xfree(oldarray);
-  } else {
-    return e_invarg;
-  }
-  return NULL;
+  colnr_T *array = NULL;
+  const char *errmsg = tabstop_set(value, &array, args->os_errbuf);
+  args->os_prep.ptr = array;
+  args->os_prep_free = xfree;
+  return errmsg;
 }
 
-/// The 'varstabstop' option is changed.
+/// The 'vartabstop' or 'varsofttabstop' option is changed.
 const char *did_set_vartabstop(optset_T *args)
 {
-  buf_T *buf = (buf_T *)args->os_buf;
-  win_T *win = (win_T *)args->os_win;
-  char **varp = (char **)args->os_varp;
-
-  if (!(*varp)[0] || ((*varp)[0] == '0' && !(*varp)[1])) {
-    XFREE_CLEAR(buf->b_p_vts_array);
-    return NULL;
+  if (args->os_varp == &p_vts || args->os_varp == &p_vsts) {
+    return NULL;  // The global value only affects new buffers.
   }
-
-  for (char *cp = *varp; *cp; cp++) {
-    if (ascii_isdigit(*cp)) {
-      continue;
-    }
-    if (*cp == ',' && cp > *varp && *(cp - 1) != ',') {
-      continue;
-    }
-    return e_invarg;
-  }
-
-  colnr_T *oldarray = buf->b_p_vts_array;
-  if (tabstop_set(*varp, &(buf->b_p_vts_array))) {
-    xfree(oldarray);
-    if (foldmethodIsIndent(win)) {
-      foldUpdateAll(win);
-    }
-  } else {
-    return e_invarg;
+  buf_T *buf = args->os_buf;
+  win_T *win = args->os_win;
+  bool soft = args->os_idx == kOptVarsofttabstop;
+  colnr_T **array = soft ? &buf->b_p_vsts_array : &buf->b_p_vts_array;
+  xfree(*array);
+  *array = args->os_prep.ptr;
+  args->os_prep.ptr = NULL;
+  if (!soft && foldmethodIsIndent(win)) {
+    foldUpdateAll(win);
   }
   return NULL;
 }
@@ -2408,16 +2031,10 @@ const char *did_set_verbosefile(optset_T *args)
   return NULL;
 }
 
-/// The 'viewoptions' option is changed.
-const char *did_set_viewoptions(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_vop, opt_ssop_values, &vop_flags, true);
-}
-
 /// The 'virtualedit' option is changed.
 const char *did_set_virtualedit(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
 
   char *ve = p_ve;
   unsigned *flags = &ve_flags;
@@ -2431,9 +2048,10 @@ const char *did_set_virtualedit(optset_T *args)
     // make the local value empty: use the global value
     *flags = 0;
   } else {
-    if (opt_strings_flags(ve, opt_ve_values, flags, true) != OK) {
-      return e_invarg;
-    } else if (strcmp(ve, args->os_oldval.string.data) != 0) {
+    const char *errmsg = opt_strings_flags(ve, opt_ve_values, flags, true, args->os_errbuf);
+    if (errmsg != NULL) {
+      return errmsg;
+    } else if (strcmp(ve, args->os_oldval.data.string.data) != 0) {
       // Recompute cursor position in case the new 've' setting
       // changes something.
       validate_virtcol(win);
@@ -2443,23 +2061,12 @@ const char *did_set_virtualedit(optset_T *args)
   return NULL;
 }
 
-int expand_set_virtualedit(optexpand_T *args, int *numMatches, char ***matches)
+/// Validate the 'whichwrap' option.
+const char *validate_whichwrap(optset_T *args)
 {
-  return expand_set_opt_string(args,
-                               opt_ve_values,
-                               ARRAY_SIZE(opt_ve_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'whichwrap' option is changed.
-const char *did_set_whichwrap(optset_T *args)
-{
-  char **varp = (char **)args->os_varp;
-
   // Add ',' to the list flags because 'whichwrap' is a flag
   // list that is comma-separated.
-  return did_set_option_listflag(*varp, WW_ALL ",", args->os_errbuf, args->os_errbuflen);
+  return check_option_listflag(args->os_newval.data.string.data, WW_ALL ",", args->os_errbuf);
 }
 
 int expand_set_whichwrap(optexpand_T *args, int *numMatches, char ***matches)
@@ -2467,55 +2074,22 @@ int expand_set_whichwrap(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_listflag(args, WW_ALL, numMatches, matches);
 }
 
+const char *validate_wildmode(optset_T *args)
+{
+  uint8_t flags[sizeof(wim_flags)];
+  if (check_opt_wim(args->os_newval.data.string.data, flags) == FAIL) {
+    return e_invarg;
+  }
+  args->os_prep.ptr = xmemdup(flags, sizeof(flags));
+  args->os_prep_free = xfree;
+  return NULL;
+}
+
 /// The 'wildmode' option is changed.
-const char *did_set_wildmode(optset_T *args FUNC_ATTR_UNUSED)
+const char *did_set_wildmode(optset_T *args)
 {
-  if (check_opt_wim() == FAIL) {
-    return e_invarg;
-  }
+  memcpy(wim_flags, args->os_prep.ptr, sizeof(wim_flags));
   return NULL;
-}
-
-int expand_set_wildmode(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_wim_values,
-                               ARRAY_SIZE(opt_wim_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'wildoptions' option is changed.
-const char *did_set_wildoptions(optset_T *args FUNC_ATTR_UNUSED)
-{
-  return did_set_opt_flags(p_wop, opt_wop_values, &wop_flags, true);
-}
-
-int expand_set_wildoptions(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_wop_values,
-                               ARRAY_SIZE(opt_wop_values) - 1,
-                               numMatches,
-                               matches);
-}
-
-/// The 'winaltkeys' option is changed.
-const char *did_set_winaltkeys(optset_T *args FUNC_ATTR_UNUSED)
-{
-  if (*p_wak == NUL || check_opt_strings(p_wak, opt_wak_values, false) != OK) {
-    return e_invarg;
-  }
-  return NULL;
-}
-
-int expand_set_winaltkeys(optexpand_T *args, int *numMatches, char ***matches)
-{
-  return expand_set_opt_string(args,
-                               opt_wak_values,
-                               ARRAY_SIZE(opt_wak_values) - 1,
-                               numMatches,
-                               matches);
 }
 
 /// The 'winbar' option is changed.
@@ -2524,10 +2098,20 @@ const char *did_set_winbar(optset_T *args)
   return did_set_statustabline_rulerformat(args, false, false);
 }
 
+/// Validate the 'winborder' or 'pumborder' option.
+const char *validate_border(optset_T *args)
+{
+  WinConfig fconfig = WIN_CONFIG_INIT;
+  Error err = ERROR_INIT;
+  bool ok = parse_winborder(&fconfig, args->os_newval.data.string.data, &err);
+  api_clear_error(&err);
+  return ok ? NULL : e_invarg;
+}
+
 /// The 'winhighlight' option is changed.
 const char *did_set_winhighlight(optset_T *args)
 {
-  win_T *win = (win_T *)args->os_win;
+  win_T *win = args->os_win;
   char **varp = (char **)args->os_varp;
   if (!parse_winhl_opt(*varp, varp == &win->w_p_winhl ? win : NULL)) {
     return e_invarg;
@@ -2540,32 +2124,46 @@ int expand_set_winhighlight(optexpand_T *args, int *numMatches, char ***matches)
   return expand_set_opt_generic(args, get_highlight_name, numMatches, matches);
 }
 
-/// Check an option that can be a range of string values.
-///
-/// @param list  when true: accept a list of values
-///
-/// @return  OK for correct value, FAIL otherwise. Empty is always OK.
-static int check_opt_strings(char *val, const char **values, int list)
+/// Format an error naming an item (at most 63 bytes) and listing its valid values.
+/// Returns `errbuf->data`, or the generic `e_invarg` when no buffer is available.
+static const char *opt_values_err(const CharBuf *errbuf, const char *fmt, const char *item,
+                                  size_t itemlen, const char **values)
 {
-  return opt_strings_flags(val, values, NULL, list);
+  if (errbuf == NULL) {
+    return e_invarg;
+  }
+  char itembuf[64];
+  xmemcpyz(itembuf, item, MIN(itemlen, sizeof(itembuf) - 1));
+  int n = vim_snprintf(errbuf->data, errbuf->size, _(fmt), itembuf);
+  for (int j = 0; values[j] != NULL && n > 0 && (size_t)n < errbuf->size; j++) {
+    n += vim_snprintf(errbuf->data + n, errbuf->size - (size_t)n, "%s%s", j == 0 ? " " : ", ",
+                      values[j]);
+  }
+  return errbuf->data;
 }
 
 /// Handle an option that can be a range of string values.
 /// Set a flag in "*flagp" for each string present.
 ///
-/// @param val  new value
-/// @param values  array of valid string values
-/// @param list  when true: accept a list of values
+/// @param val      new value
+/// @param values   array of valid string values
+/// @param list     when true: accept a list of values
+/// @param errbuf   buffer for the error message (may be NULL, then a generic error is returned)
 ///
-/// @return  OK for correct value, FAIL otherwise. Empty is always OK.
-static int opt_strings_flags(const char *val, const char **values, unsigned *flagp, bool list)
+/// @return  NULL for a correct value, otherwise an error message. Empty is always OK.
+static const char *opt_strings_flags(const char *val, const char **values, unsigned *flagp,
+                                     bool list, const CharBuf *errbuf)
 {
   unsigned new_flags = 0;
 
-  while (*val) {
+  // If not list and val is empty, then force one iteration of the while loop
+  bool iter_one = (*val == NUL) && !list;
+
+  while (*val || iter_one) {
     for (unsigned i = 0;; i++) {
       if (values[i] == NULL) {          // val not found in values[]
-        return FAIL;
+        return opt_values_err(errbuf, N_("E474: Invalid value '%s', expected one of:"),
+                              val, strcspn(val, ","), values);
       }
 
       size_t len = strlen(values[i]);
@@ -2577,18 +2175,166 @@ static int opt_strings_flags(const char *val, const char **values, unsigned *fla
         break;                  // check next item in val list
       }
     }
+    if (iter_one) {
+      break;
+    }
   }
   if (flagp != NULL) {
     *flagp = new_flags;
   }
 
-  return OK;
+  return NULL;
+}
+
+/// Format a schema-validation error naming the offending key. Returns `errbuf->data`, or the generic
+/// `e_invarg` when no buffer is available.
+static const char *opt_schema_err(const CharBuf *errbuf, const char *fmt, const char *key,
+                                  size_t keylen)
+{
+  if (errbuf == NULL) {
+    return e_invarg;
+  }
+  char keybuf[64];
+  xmemcpyz(keybuf, key, MIN(keylen, sizeof(keybuf) - 1));
+  return opt_error(errbuf, fmt, keybuf);
+}
+
+/// Validates a dict option against its schema (options.lua). On failure, writes a msg to `errbuf`.
+///
+/// @param val     The option value.
+/// @param schema  NULL-terminated schema array (opt_<name>_schema).
+/// @param errbuf  Error message (may be NULL, then a generic error is returned).
+///
+/// @return  NULL when valid, otherwise an (untranslated) error message.
+const char *opt_strings_check(const char *val, const OptSchemaItem *schema, const CharBuf *errbuf)
+  FUNC_ATTR_NONNULL_ARG(1, 2)
+{
+  const char *key, *v;
+  size_t keylen, vlen;
+  for (const char *p = val; option_next_keyval(&p, &key, &keylen, &v, &vlen);) {
+    if (keylen == 0 && v == NULL) {
+      continue;  // tolerate empty parts, e.g. "a,,b"
+    }
+    const OptSchemaItem *it = schema;
+    while (it->name != NULL && !option_slice_eq(key, keylen, it->name)) {
+      it++;
+    }
+    if (it->name == NULL) {
+      return opt_schema_err(errbuf, N_("E474: Unknown item '%s'"), key, keylen);
+    }
+    switch (it->kind) {
+    case kOptSchemaFlag:
+      if (v != NULL) {
+        return opt_schema_err(errbuf, N_("E474: '%s' does not take a value"), key, keylen);
+      }
+      break;
+    case kOptSchemaNum:
+    case kOptSchemaSNum: {
+      // snum allows a leading '-'; both require at least one digit and nothing else.
+      size_t i = (v != NULL && it->kind == kOptSchemaSNum && *v == '-') ? 1 : 0;
+      bool ok = v != NULL && vlen > i;
+      for (; ok && i < vlen; i++) {
+        ok = ascii_isdigit((uint8_t)v[i]);
+      }
+      if (!ok) {
+        return opt_schema_err(errbuf, N_("E474: '%s' requires a number"), key, keylen);
+      }
+      // The value must fit the `int` it is parsed into (opt_fill() uses getdigits_int()).
+      char *end = (char *)v;
+      intmax_t n;
+      if (!try_getdigits(&end, &n) || n < INT_MIN || n > INT_MAX) {
+        return opt_schema_err(errbuf, N_("E474: '%s' number is out of range"), key, keylen);
+      }
+      break;
+    }
+    case kOptSchemaEnum: {
+      const char **ev = it->enum_values;
+      while (v != NULL && *ev != NULL && !option_slice_eq(v, vlen, *ev)) {
+        ev++;
+      }
+      if (v != NULL && *ev != NULL) {
+        break;  // matched an enum value
+      }
+      return opt_values_err(errbuf, N_("E474: '%s' must be one of:"), key, keylen, it->enum_values);
+    }
+    case kOptSchemaStr:
+      if (v == NULL) {
+        return opt_schema_err(errbuf, N_("E474: '%s' requires a value"), key, keylen);
+      }
+      if (vlen >= 256) {  // This limit must match `keyset_str_max` (gen_options.lua).
+        return opt_schema_err(errbuf, N_("E474: '%s' value is too long"), key, keylen);
+      }
+      break;
+    }
+  }
+  return NULL;
+}
+
+/// Parses a validated dict option into `out`. String-ish values live in fixed `char[]` fields (not
+/// allocated), so the keyset owns nothing and needs no free.
+///
+/// @param value Option value in ":set"-string form.
+/// @param get_field Perfect-hash fn.
+/// @param out Caller-provided keyset storage (`OptKeyDict_…`).
+void opt_fill(const char *value, FieldHashfn get_field, void *out)
+  FUNC_ATTR_NONNULL_ALL
+{
+  const char *key, *v;
+  size_t keylen, vlen;
+  for (const char *p = value; option_next_keyval(&p, &key, &keylen, &v, &vlen);) {
+    const KeySetLink *f = get_field(key, keylen);
+    if (f == NULL) {
+      continue;  // unknown key can't occur after validation
+    }
+    void *field = (char *)out + f->ptr_off;
+    switch (f->type) {
+    case kObjectTypeBoolean:
+      *(Boolean *)field = true;  // a flag: present means true
+      break;
+    case kObjectTypeInteger: {
+      char *end = (char *)v;
+      *(Integer *)field = getdigits_int(&end, false, 0);
+      break;
+    }
+    case kObjectTypeString:
+      // A repeated key is "last wins" (overwritten). opt_strings_check() bounds the size.
+      memcpy(field, v, vlen);
+      ((char *)field)[vlen] = NUL;
+      break;
+    default:
+      break;
+    }
+    ((OptKeySet *)out)->is_set_ |= (1ULL << (unsigned)f->opt_index);
+  }
+}
+
+/// Reify a dict-option value to a keyset (`OptKeyDict_…`). String values live in fixed char[]
+/// fields (not allocated), so the keyset owns nothing and needs no free.
+///
+/// @param value   Option value in ":set"-string form.
+/// @param opt_idx Option idx.
+/// @param keyset  Caller-provided storage, or NULL to use shared static storage.
+///                Shared storage is overwritten by the next call using NULL.
+///                Cleared first; a NULL or empty value yields an all-unset keyset.
+/// @return The keyset (for convenient assignment).
+void *opt_keyset(const char *value, OptIndex opt_idx, void *keyset)
+{
+  static OptKeyDict shared;
+  if (keyset == NULL) {
+    keyset = &shared;
+  }
+  const OptDictSchema *si = opt_dict_schema(opt_idx);
+  memset(keyset, 0, si->size);
+  if (value != NULL) {
+    opt_fill(value, si->get_field, keyset);
+  }
+  return keyset;
 }
 
 /// @return  OK if "p" is a valid fileformat name, FAIL otherwise.
 int check_ff_value(char *p)
 {
-  return check_opt_strings(p, opt_ff_values, false);
+  return opt_strings_flags(p, opt_ff_values, NULL, false, NULL) == NULL ? OK : FAIL;
 }
 
 static const char e_conflicts_with_value_of_listchars[]
@@ -2617,79 +2363,45 @@ static schar_T get_encoded_char_adv(const char **p)
     return (char2cells((int)num) > 1) ? 0 : schar_from_char((int)num);
   }
 
-  int clen = utfc_ptr2len(s);
-  int firstc;
-  schar_T c = utfc_ptr2schar(s, &firstc);
-  *p += clen;
+  StrCharInfo ci = utf_ptr2StrCharInfo(s);
+  ClusterInfo cli = utf_ClusterInfo(ci);
+  *p = cli.next.ptr;
   // Invalid UTF-8 byte or doublewidth not allowed
-  return ((clen == 1 && firstc > 127) || char2cells(firstc) > 1) ? 0 : c;
+  return cli.cells > 1 ? 0 : schar_from_cluster(ci, cli);
 }
 
 struct chars_tab {
-  schar_T *cp;       ///< char value
-  const char *name;  ///< char id
-  const char *def;   ///< default value
-  const char *fallback;      ///< default value when "def" isn't single-width
+  schar_T *cp;           ///< char value
+  String name;           ///< char id
+  const char *def;       ///< default value
+  const char *fallback;  ///< default value when "def" isn't single-width
 };
+
+#define CHARSTAB_ENTRY(cp, name, def, fallback) \
+  { (cp), STATIC_CSTR_STRING_INIT(name), def, fallback }
 
 static fcs_chars_T fcs_chars;
-static const struct chars_tab fcs_tab[] = {
-  { &fcs_chars.stl,        "stl",       " ", NULL },
-  { &fcs_chars.stlnc,      "stlnc",     " ", NULL },
-  { &fcs_chars.wbr,        "wbr",       " ", NULL },
-  { &fcs_chars.horiz,      "horiz",     "─", "-" },
-  { &fcs_chars.horizup,    "horizup",   "┴", "-" },
-  { &fcs_chars.horizdown,  "horizdown", "┬", "-" },
-  { &fcs_chars.vert,       "vert",      "│", "|" },
-  { &fcs_chars.vertleft,   "vertleft",  "┤", "|" },
-  { &fcs_chars.vertright,  "vertright", "├", "|" },
-  { &fcs_chars.verthoriz,  "verthoriz", "┼", "+" },
-  { &fcs_chars.fold,       "fold",      "·", "-" },
-  { &fcs_chars.foldopen,   "foldopen",  "-", NULL },
-  { &fcs_chars.foldclosed, "foldclose", "+", NULL },
-  { &fcs_chars.foldsep,    "foldsep",   "│", "|" },
-  { &fcs_chars.diff,       "diff",      "-", NULL },
-  { &fcs_chars.msgsep,     "msgsep",    " ", NULL },
-  { &fcs_chars.eob,        "eob",       "~", NULL },
-  { &fcs_chars.lastline,   "lastline",  "@", NULL },
-};
-
 static lcs_chars_T lcs_chars;
-static const struct chars_tab lcs_tab[] = {
-  { &lcs_chars.eol,     "eol",            NULL, NULL },
-  { &lcs_chars.ext,     "extends",        NULL, NULL },
-  { &lcs_chars.nbsp,    "nbsp",           NULL, NULL },
-  { &lcs_chars.prec,    "precedes",       NULL, NULL },
-  { &lcs_chars.space,   "space",          NULL, NULL },
-  { &lcs_chars.tab2,    "tab",            NULL, NULL },
-  { &lcs_chars.lead,    "lead",           NULL, NULL },
-  { &lcs_chars.trail,   "trail",          NULL, NULL },
-  { &lcs_chars.conceal, "conceal",        NULL, NULL },
-  { NULL,               "multispace",     NULL, NULL },
-  { NULL,               "leadmultispace", NULL, NULL },
-};
 
-static char *field_value_err(char *errbuf, size_t errbuflen, const char *fmt, const char *field)
-{
-  if (errbuf == NULL) {
-    return "";
-  }
-  vim_snprintf(errbuf, errbuflen, _(fmt), field);
-  return errbuf;
-}
+// Generated from options.lua:
+// - 'fillchars' => fcs_tab[]
+// - 'listchars' => lcs_tab[]
+#include "options_chartab.generated.h"
+
+#undef CHARSTAB_ENTRY
 
 /// Handle setting 'listchars' or 'fillchars'.
 /// Assume monocell characters
 ///
 /// @param value      points to either the global or the window-local value.
 /// @param what       kListchars or kFillchars
-/// @param apply      if false, do not store the flags, only check for errors.
+/// @param apply      if false, validate the supplied value without resolving the local default
+///                   or changing derived state.
 /// @param errbuf     buffer for error message, can be NULL if it won't be used.
-/// @param errbuflen  size of error buffer.
 ///
 /// @return error message, NULL if it's OK.
 const char *set_chars_option(win_T *wp, const char *value, CharsOption what, bool apply,
-                             char *errbuf, size_t errbuflen)
+                             const CharBuf *errbuf)
 {
   const char *last_multispace = NULL;   // Last occurrence of "multispace:"
   const char *last_lmultispace = NULL;  // Last occurrence of "leadmultispace:"
@@ -2701,19 +2413,21 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
   if (what == kListchars) {
     tab = lcs_tab;
     entries = ARRAY_SIZE(lcs_tab);
-    if (wp->w_p_lcs[0] == NUL) {
+    if (apply && wp->w_p_lcs[0] == NUL) {
       value = p_lcs;  // local value is empty, use the global value
     }
   } else {
     tab = fcs_tab;
     entries = ARRAY_SIZE(fcs_tab);
-    if (wp->w_p_fcs[0] == NUL) {
+    if (apply && wp->w_p_fcs[0] == NUL) {
       value = p_fcs;  // local value is empty, use the global value
     }
   }
 
   // first round: check for valid value, second round: assign values
   for (int round = 0; round <= (apply ? 1 : 0); round++) {
+    bool has_tab = false, has_leadtab = false;
+
     if (round > 0) {
       // After checking that the value is valid: set defaults
       for (int i = 0; i < entries; i++) {
@@ -2728,6 +2442,8 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
       if (what == kListchars) {
         lcs_chars.tab1 = NUL;
         lcs_chars.tab3 = NUL;
+        lcs_chars.leadtab1 = NUL;
+        lcs_chars.leadtab3 = NUL;
 
         if (multispace_len > 0) {
           lcs_chars.multispace = xmalloc(((size_t)multispace_len + 1) * sizeof(schar_T));
@@ -2749,13 +2465,14 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
     while (*p) {
       int i;
       for (i = 0; i < entries; i++) {
-        const size_t len = strlen(tab[i].name);
-        if (!(strncmp(p, tab[i].name, len) == 0 && p[len] == ':')) {
+        if (!(strncmp(p, tab[i].name.data,
+                      tab[i].name.size) == 0 && p[tab[i].name.size] == ':')) {
           continue;
         }
 
-        if (what == kListchars && strcmp(tab[i].name, "multispace") == 0) {
-          const char *s = p + len + 1;
+        const char *s = p + tab[i].name.size + 1;
+
+        if (what == kListchars && strcmp(tab[i].name.data, "multispace") == 0) {
           if (round == 0) {
             // Get length of lcs-multispace string in the first round
             last_multispace = p;
@@ -2763,19 +2480,15 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
             while (*s != NUL && *s != ',') {
               schar_T c1 = get_encoded_char_adv(&s);
               if (c1 == 0) {
-                return field_value_err(errbuf, errbuflen,
-                                       e_wrong_character_width_for_field_str,
-                                       tab[i].name);
+                return opt_error(errbuf, e_wrong_character_width_for_field_str, tab[i].name.data);
               }
               multispace_len++;
             }
             if (multispace_len == 0) {
               // lcs-multispace cannot be an empty string
-              return field_value_err(errbuf, errbuflen,
-                                     e_wrong_number_of_characters_for_field_str,
-                                     tab[i].name);
+              return opt_error(errbuf, e_wrong_number_of_characters_for_field_str,
+                               tab[i].name.data);
             }
-            p = s;
           } else {
             int multispace_pos = 0;
             while (*s != NUL && *s != ',') {
@@ -2784,33 +2497,28 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
                 lcs_chars.multispace[multispace_pos++] = c1;
               }
             }
-            p = s;
           }
+          p = s;
           break;
         }
 
-        if (what == kListchars && strcmp(tab[i].name, "leadmultispace") == 0) {
-          const char *s = p + len + 1;
+        if (what == kListchars && strcmp(tab[i].name.data, "leadmultispace") == 0) {
           if (round == 0) {
-            // get length of lcs-leadmultispace string in first round
+            // Get length of lcs-leadmultispace string in first round
             last_lmultispace = p;
             lead_multispace_len = 0;
             while (*s != NUL && *s != ',') {
               schar_T c1 = get_encoded_char_adv(&s);
               if (c1 == 0) {
-                return field_value_err(errbuf, errbuflen,
-                                       e_wrong_character_width_for_field_str,
-                                       tab[i].name);
+                return opt_error(errbuf, e_wrong_character_width_for_field_str, tab[i].name.data);
               }
               lead_multispace_len++;
             }
             if (lead_multispace_len == 0) {
               // lcs-leadmultispace cannot be an empty string
-              return field_value_err(errbuf, errbuflen,
-                                     e_wrong_number_of_characters_for_field_str,
-                                     tab[i].name);
+              return opt_error(errbuf, e_wrong_number_of_characters_for_field_str,
+                               tab[i].name.data);
             }
-            p = s;
           } else {
             int multispace_pos = 0;
             while (*s != NUL && *s != ',') {
@@ -2819,44 +2527,38 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
                 lcs_chars.leadmultispace[multispace_pos++] = c1;
               }
             }
-            p = s;
           }
+          p = s;
           break;
         }
 
-        const char *s = p + len + 1;
         if (*s == NUL) {
-          return field_value_err(errbuf, errbuflen,
-                                 e_wrong_number_of_characters_for_field_str,
-                                 tab[i].name);
+          return opt_error(errbuf, e_wrong_number_of_characters_for_field_str, tab[i].name.data);
         }
         schar_T c1 = get_encoded_char_adv(&s);
         if (c1 == 0) {
-          return field_value_err(errbuf, errbuflen,
-                                 e_wrong_character_width_for_field_str,
-                                 tab[i].name);
+          return opt_error(errbuf, e_wrong_character_width_for_field_str, tab[i].name.data);
         }
         schar_T c2 = 0;
         schar_T c3 = 0;
-        if (tab[i].cp == &lcs_chars.tab2) {
+        if (tab[i].cp == &lcs_chars.tab2 || tab[i].cp == &lcs_chars.leadtab2) {
           if (*s == NUL) {
-            return field_value_err(errbuf, errbuflen,
-                                   e_wrong_number_of_characters_for_field_str,
-                                   tab[i].name);
+            return opt_error(errbuf, e_wrong_number_of_characters_for_field_str, tab[i].name.data);
           }
           c2 = get_encoded_char_adv(&s);
           if (c2 == 0) {
-            return field_value_err(errbuf, errbuflen,
-                                   e_wrong_character_width_for_field_str,
-                                   tab[i].name);
+            return opt_error(errbuf, e_wrong_character_width_for_field_str, tab[i].name.data);
           }
           if (!(*s == ',' || *s == NUL)) {
             c3 = get_encoded_char_adv(&s);
             if (c3 == 0) {
-              return field_value_err(errbuf, errbuflen,
-                                     e_wrong_character_width_for_field_str,
-                                     tab[i].name);
+              return opt_error(errbuf, e_wrong_character_width_for_field_str, tab[i].name.data);
             }
+          }
+          if (tab[i].cp == &lcs_chars.tab2) {
+            has_tab = true;
+          } else {  // tab[i].cp == &lcs_chars.leadtab2
+            has_leadtab = true;
           }
         }
 
@@ -2866,6 +2568,10 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
               lcs_chars.tab1 = c1;
               lcs_chars.tab2 = c2;
               lcs_chars.tab3 = c3;
+            } else if (tab[i].cp == &lcs_chars.leadtab2) {
+              lcs_chars.leadtab1 = c1;
+              lcs_chars.leadtab2 = c2;
+              lcs_chars.leadtab3 = c3;
             } else if (tab[i].cp != NULL) {
               *(tab[i].cp) = c1;
             }
@@ -2873,9 +2579,7 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
           p = s;
           break;
         } else {
-          return field_value_err(errbuf, errbuflen,
-                                 e_wrong_number_of_characters_for_field_str,
-                                 tab[i].name);
+          return opt_error(errbuf, e_wrong_number_of_characters_for_field_str, tab[i].name.data);
         }
       }
 
@@ -2886,6 +2590,10 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
       if (*p == ',') {
         p++;
       }
+    }
+
+    if (what == kListchars && has_leadtab && !has_tab) {
+      return e_leadtab_requires_tab;
     }
   }
 
@@ -2906,22 +2614,22 @@ const char *set_chars_option(win_T *wp, const char *value, CharsOption what, boo
 /// 'fillchars' option.
 char *get_fillchars_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
 {
-  if (idx >= (int)ARRAY_SIZE(fcs_tab)) {
+  if (idx < 0 || idx >= (int)ARRAY_SIZE(fcs_tab)) {
     return NULL;
   }
 
-  return (char *)fcs_tab[idx].name;
+  return fcs_tab[idx].name.data;
 }
 
 /// Function given to ExpandGeneric() to obtain possible arguments of the
 /// 'listchars' option.
 char *get_listchars_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
 {
-  if (idx >= (int)ARRAY_SIZE(lcs_tab)) {
+  if (idx < 0 || idx >= (int)ARRAY_SIZE(lcs_tab)) {
     return NULL;
   }
 
-  return (char *)lcs_tab[idx].name;
+  return lcs_tab[idx].name.data;
 }
 
 /// Check all global and local values of 'listchars' and 'fillchars'.
@@ -2930,19 +2638,44 @@ char *get_listchars_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
 /// @return  an untranslated error message if any of them is invalid, NULL otherwise.
 const char *check_chars_options(void)
 {
-  if (set_chars_option(curwin, p_lcs, kListchars, false, NULL, 0) != NULL) {
+  if (set_chars_option(curwin, p_lcs, kListchars, false, NULL) != NULL) {
     return e_conflicts_with_value_of_listchars;
   }
-  if (set_chars_option(curwin, p_fcs, kFillchars, false, NULL, 0) != NULL) {
+  if (set_chars_option(curwin, p_fcs, kFillchars, false, NULL) != NULL) {
     return e_conflicts_with_value_of_fillchars;
   }
   FOR_ALL_TAB_WINDOWS(tp, wp) {
-    if (set_chars_option(wp, wp->w_p_lcs, kListchars, true, NULL, 0) != NULL) {
+    if (set_chars_option(wp, wp->w_p_lcs, kListchars, true, NULL) != NULL) {
       return e_conflicts_with_value_of_listchars;
     }
-    if (set_chars_option(wp, wp->w_p_fcs, kFillchars, true, NULL, 0) != NULL) {
+    if (set_chars_option(wp, wp->w_p_fcs, kFillchars, true, NULL) != NULL) {
       return e_conflicts_with_value_of_fillchars;
     }
   }
   return NULL;
+}
+
+const char *validate_previewpopup(optset_T *args)
+{
+  WinConfig fconfig = WIN_CONFIG_INIT;
+  if (!win_previewpopup_config(args->os_newval.data.string.data, &fconfig)) {
+    return e_invarg;
+  }
+  return NULL;
+}
+
+int expand_set_popupoption(optexpand_T *args, int *numMatches, char ***matches)
+{
+  expand_T *xp = args->oe_xp;
+
+  if (xp->xp_pattern > args->oe_set_arg && *(xp->xp_pattern - 1) == ':') {
+    if (completing_value_for_subopt(args, "border")) {
+      return expand_set_opt_string(args, opt_pvp_border_values,
+                                   ARRAY_SIZE(opt_pvp_border_values) - 1, numMatches, matches);
+    }
+    return FAIL;  // "height:"/"width:" = number, nothing to complete.
+  }
+
+  return expand_set_opt_string(args, opt_pvp_values, ARRAY_SIZE(opt_pvp_values) - 1,
+                               numMatches, matches);
 }

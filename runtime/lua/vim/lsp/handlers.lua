@@ -1,6 +1,5 @@
 local log = require('vim.lsp.log')
 local protocol = require('vim.lsp.protocol')
-local ms = protocol.Methods
 local util = require('vim.lsp.util')
 local api = vim.api
 local completion = require('vim.lsp.completion')
@@ -22,14 +21,31 @@ local RSC = {}
 local NSC = {}
 
 --- Writes to error buffer.
----@param ... string Will be concatenated before being written
+---@param ... string|number Will be concatenated before being written
 local function err_message(...)
   vim.notify(table.concat(vim.iter({ ... }):flatten():totable()), vim.log.levels.ERROR)
   api.nvim_command('redraw')
 end
 
+--- @param params lsp.ShowMessageParams|lsp.ShowMessageRequestParams
+--- @param ctx lsp.HandlerContext
+local function show_message_notification(params, ctx)
+  local message_type = params.type
+  local message = params.message
+  local client_id = ctx.client_id
+  local client = vim.lsp.get_client_by_id(client_id)
+  local client_name = client and client.name or string.format('id=%d', client_id)
+  if not client then
+    err_message('LSP[', client_name, '] client has shut down after sending ', message)
+  end
+  message = ('LSP[%s] %s'):format(client_name, message)
+  vim.notify(message, log._from_lsp_level(message_type))
+  return params
+end
+
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#workspace_executeCommand
-RCS[ms.workspace_executeCommand] = function(_, _, _)
+---@diagnostic disable-next-line: deprecated
+RCS['workspace/executeCommand'] = function(_, _, _)
   -- Error handling is done implicitly by wrapping all handlers; see end of this file
 end
 
@@ -37,7 +53,7 @@ end
 ---@param params lsp.ProgressParams
 ---@param ctx lsp.HandlerContext
 ---@diagnostic disable-next-line:no-unknown
-RSC[ms.dollar_progress] = function(_, params, ctx)
+RSC['$/progress'] = function(_, params, ctx)
   local client = vim.lsp.get_client_by_id(ctx.client_id)
   if not client then
     err_message('LSP[id=', tostring(ctx.client_id), '] client has shut down during progress update')
@@ -47,7 +63,7 @@ RSC[ms.dollar_progress] = function(_, params, ctx)
   local value = params.value
 
   if type(value) == 'table' then
-    kind = value.kind
+    kind = value.kind --- @type string
     -- Carry over title of `begin` messages to `report` and `end` messages
     -- So that consumers always have it available, even if they consume a
     -- subset of the full sequence
@@ -73,7 +89,7 @@ end
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#window_workDoneProgress_create
 ---@param params lsp.WorkDoneProgressCreateParams
 ---@param ctx lsp.HandlerContext
-RSC[ms.window_workDoneProgress_create] = function(_, params, ctx)
+RSC['window/workDoneProgress/create'] = function(_, params, ctx)
   local client = vim.lsp.get_client_by_id(ctx.client_id)
   if not client then
     err_message('LSP[id=', tostring(ctx.client_id), '] client has shut down during progress update')
@@ -85,54 +101,85 @@ end
 
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#window_showMessageRequest
 ---@param params lsp.ShowMessageRequestParams
-RSC[ms.window_showMessageRequest] = function(_, params)
-  local actions = params.actions or {}
-  local co, is_main = coroutine.running()
-  if co and not is_main then
-    local opts = {
-      prompt = params.message .. ': ',
-      format_item = function(action)
-        return (action.title:gsub('\r\n', '\\r\\n')):gsub('\n', '\\n')
-      end,
-    }
-    vim.ui.select(actions, opts, function(choice)
-      -- schedule to ensure resume doesn't happen _before_ yield with
-      -- default synchronous vim.ui.select
-      vim.schedule(function()
-        coroutine.resume(co, choice or vim.NIL)
+RSC['window/showMessageRequest'] = function(_, params, ctx)
+  local actions = params.actions
+  if actions and next(actions) then
+    local co, is_main = coroutine.running()
+    if co and not is_main then
+      local opts = {
+        kind = 'lsp_message',
+        prompt = params.message .. ': ',
+        ---@param action lsp.MessageActionItem
+        ---@return string
+        format_item = function(action)
+          return (action.title:gsub('\r\n', '\\r\\n'):gsub('\n', '\\n'))
+        end,
+      }
+      vim.ui.select(actions, opts, function(choice)
+        -- schedule to ensure resume doesn't happen _before_ yield with
+        -- default synchronous vim.ui.select
+        vim.schedule(function()
+          coroutine.resume(co, choice or vim.NIL)
+        end)
       end)
-    end)
-    return coroutine.yield()
-  else
-    local option_strings = { params.message, '\nRequest Actions:' }
-    for i, action in ipairs(actions) do
-      local title = action.title:gsub('\r\n', '\\r\\n')
-      title = title:gsub('\n', '\\n')
-      table.insert(option_strings, string.format('%d. %s', i, title))
-    end
-    local choice = vim.fn.inputlist(option_strings)
-    if choice < 1 or choice > #actions then
-      return vim.NIL
+      -- The coroutine.running() check above guards this yield.
+      ---@diagnostic disable-next-line: await-in-sync
+      return coroutine.yield()
     else
-      return actions[choice]
+      local option_strings = { params.message, '\nRequest Actions:' }
+      for i, action in ipairs(actions) do
+        local title = action.title:gsub('\r\n', '\\r\\n')
+        title = title:gsub('\n', '\\n')
+        table.insert(option_strings, string.format('%d. %s', i, title))
+      end
+      local choice = vim.fn.inputlist(option_strings)
+      if choice < 1 or choice > #actions then
+        return vim.NIL
+      else
+        return actions[choice]
+      end
     end
+  else
+    -- No actions, just show the message.
+    show_message_notification(params, ctx)
+    return vim.NIL
   end
 end
 
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#client_registerCapability
 --- @param params lsp.RegistrationParams
-RSC[ms.client_registerCapability] = function(_, params, ctx)
+RSC['client/registerCapability'] = function(_, params, ctx)
   local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
   client:_register(params.registrations)
   for bufnr in pairs(client.attached_buffers) do
     vim.lsp._set_defaults(client, bufnr)
+  end
+  for _, reg in ipairs(params.registrations) do
+    -- The capability framework's attach loop only runs during initial Client:on_attach.
+    -- When a client dynamically registers a new method, we need to manually trigger
+    -- on_attach for capabilities that are now supported.
+    for _, Cap in pairs(vim.lsp._capability.all) do
+      if reg.method == Cap.method then
+        for bufnr in pairs(client.attached_buffers) do
+          if
+            client:supports_method(Cap.method, bufnr)
+            and vim.lsp._capability.is_enabled(Cap.name, { bufnr = bufnr, client_id = client.id })
+          then
+            local capability = Cap.active[bufnr] or Cap:new(bufnr)
+            if not capability.client_state[client.id] then
+              capability:on_attach(client.id)
+            end
+          end
+        end
+      end
+    end
   end
   return vim.NIL
 end
 
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#client_unregisterCapability
 --- @param params lsp.UnregistrationParams
-RSC[ms.client_unregisterCapability] = function(_, params, ctx)
+RSC['client/unregisterCapability'] = function(_, params, ctx)
   local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
   client:_unregister(params.unregisterations)
   return vim.NIL
@@ -140,7 +187,7 @@ end
 
 -- TODO(lewis6991): Do we need to notify other servers?
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#workspace_applyEdit
-RSC[ms.workspace_applyEdit] = function(_, params, ctx)
+RSC['workspace/applyEdit'] = function(_, params, ctx)
   assert(
     params,
     'workspace/applyEdit must be called with `ApplyWorkspaceEditParams`. Server is violating the specification'
@@ -167,7 +214,7 @@ end
 
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#workspace_configuration
 --- @param params lsp.ConfigurationParams
-RSC[ms.workspace_configuration] = function(_, params, ctx)
+RSC['workspace/configuration'] = function(_, params, ctx)
   local client = vim.lsp.get_client_by_id(ctx.client_id)
   if not client then
     err_message(
@@ -193,13 +240,16 @@ RSC[ms.workspace_configuration] = function(_, params, ctx)
         value = vim.NIL
       end
       table.insert(response, value)
+    else
+      -- If no section is provided, return settings as is
+      table.insert(response, client.settings)
     end
   end
   return response
 end
 
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#workspace_workspaceFolders
-RSC[ms.workspace_workspaceFolders] = function(_, _, ctx)
+RSC['workspace/workspaceFolders'] = function(_, _, ctx)
   local client = vim.lsp.get_client_by_id(ctx.client_id)
   if not client then
     err_message('LSP[id=', ctx.client_id, '] client has shut down after sending the message')
@@ -208,22 +258,19 @@ RSC[ms.workspace_workspaceFolders] = function(_, _, ctx)
   return client.workspace_folders or vim.NIL
 end
 
-NSC[ms.textDocument_publishDiagnostics] = function(...)
+NSC['textDocument/publishDiagnostics'] = function(...)
   return vim.lsp.diagnostic.on_publish_diagnostics(...)
 end
 
 --- @private
-RCS[ms.textDocument_diagnostic] = function(...)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/diagnostic'] = function(...)
   return vim.lsp.diagnostic.on_diagnostic(...)
 end
 
 --- @private
-RCS[ms.textDocument_codeLens] = function(...)
-  return vim.lsp.codelens.on_codelens(...)
-end
-
---- @private
-RCS[ms.textDocument_inlayHint] = function(...)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/inlayHint'] = function(...)
   return vim.lsp.inlay_hint.on_inlayhint(...)
 end
 
@@ -231,7 +278,7 @@ end
 ---
 --- The returned function has an optional {config} parameter that accepts |vim.lsp.ListOpts|
 ---
----@param map_result fun(resp, bufnr: integer): table to convert the response
+---@param map_result fun(resp: any, bufnr: integer, position_encoding: 'utf-8'|'utf-16'|'utf-32'): table to convert the response
 ---@param entity string name of the resource used in a `not found` error message
 ---@param title_fn fun(ctx: lsp.HandlerContext): string Function to call to generate list title
 ---@return lsp.Handler
@@ -244,15 +291,16 @@ local function response_to_list(map_result, entity, title_fn)
     end
     config = config or {}
     local title = title_fn(ctx)
-    local items = map_result(result, ctx.bufnr)
+    local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
+    local items = map_result(result, ctx.bufnr, client.offset_encoding)
 
     local list = { title = title, items = items, context = ctx }
-    if config.loclist then
-      vim.fn.setloclist(0, {}, ' ', list)
-      vim.cmd.lopen()
-    elseif config.on_list then
+    if config.on_list then
       assert(vim.is_callable(config.on_list), 'on_list is not a function')
       config.on_list(list)
+    elseif config.loclist then
+      vim.fn.setloclist(0, {}, ' ', list)
+      vim.cmd.lopen()
     else
       vim.fn.setqflist({}, ' ', list)
       vim.cmd('botright copen')
@@ -262,24 +310,27 @@ end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_documentSymbol
-RCS[ms.textDocument_documentSymbol] = response_to_list(
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/documentSymbol'] = response_to_list(
   util.symbols_to_items,
   'document symbols',
   function(ctx)
-    local fname = vim.fn.fnamemodify(vim.uri_to_fname(ctx.params.textDocument.uri), ':.')
+    local fname = vim.fn.fnamemodify(vim.uri.to_fname(ctx.params.textDocument.uri), ':.')
     return string.format('Symbols in %s', fname)
   end
 )
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#workspace_symbol
-RCS[ms.workspace_symbol] = response_to_list(util.symbols_to_items, 'symbols', function(ctx)
+---@diagnostic disable-next-line: deprecated
+RCS['workspace/symbol'] = response_to_list(util.symbols_to_items, 'symbols', function(ctx)
   return string.format("Symbols matching '%s'", ctx.params.query)
 end)
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_rename
-RCS[ms.textDocument_rename] = function(_, result, ctx)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/rename'] = function(_, result, ctx)
   if not result then
     vim.notify("Language server couldn't provide rename result", vim.log.levels.INFO)
     return
@@ -290,27 +341,30 @@ end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_rangeFormatting
-RCS[ms.textDocument_rangeFormatting] = function(_, result, ctx)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/rangeFormatting'] = function(_, result, ctx)
   if not result then
     return
   end
   local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
-  util.apply_text_edits(result, ctx.bufnr, client.offset_encoding)
+  util.apply_text_edits(result, assert(ctx.bufnr), client.offset_encoding)
 end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_formatting
-RCS[ms.textDocument_formatting] = function(_, result, ctx)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/formatting'] = function(_, result, ctx)
   if not result then
     return
   end
   local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
-  util.apply_text_edits(result, ctx.bufnr, client.offset_encoding)
+  util.apply_text_edits(result, assert(ctx.bufnr), client.offset_encoding)
 end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_completion
-RCS[ms.textDocument_completion] = function(_, result, _)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/completion'] = function(_, result, _)
   if vim.tbl_isempty(result or {}) then
     return
   end
@@ -380,9 +434,9 @@ end
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_hover
 --- @diagnostic disable-next-line: deprecated
-RCS[ms.textDocument_hover] = M.hover
+RCS['textDocument/hover'] = M.hover
 
-local sig_help_ns = api.nvim_create_namespace('vim_lsp_signature_help')
+local sig_help_ns = api.nvim_create_namespace('nvim.lsp.signature_help')
 
 --- @deprecated remove in 0.13
 --- |lsp-handler| for the method "textDocument/signatureHelp".
@@ -449,11 +503,12 @@ end
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_signatureHelp
 --- @diagnostic disable-next-line:deprecated
-RCS[ms.textDocument_signatureHelp] = M.signature_help
+RCS['textDocument/signatureHelp'] = M.signature_help
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_documentHighlight
-RCS[ms.textDocument_documentHighlight] = function(_, result, ctx)
+---@diagnostic disable-next-line: deprecated
+RCS['textDocument/documentHighlight'] = function(_, result, ctx)
   if not result then
     return
   end
@@ -462,19 +517,18 @@ RCS[ms.textDocument_documentHighlight] = function(_, result, ctx)
   if not client then
     return
   end
-  util.buf_highlight_references(ctx.bufnr, result, client.offset_encoding)
+  util.buf_highlight_references(assert(ctx.bufnr), result, client.offset_encoding)
 end
 
---- @private
----
 --- Displays call hierarchy in the quickfix window.
 ---
 --- @param direction 'from'|'to' `"from"` for incoming calls and `"to"` for outgoing calls
 --- @overload fun(direction:'from'): fun(_, result: lsp.CallHierarchyIncomingCall[]?)
 --- @overload fun(direction:'to'): fun(_, result: lsp.CallHierarchyOutgoingCall[]?)
 local function make_call_hierarchy_handler(direction)
-  --- @param result lsp.CallHierarchyIncomingCall[]|lsp.CallHierarchyOutgoingCall[]
-  return function(_, result)
+  --- @param result lsp.CallHierarchyIncomingCall[]|lsp.CallHierarchyOutgoingCall[]|nil
+  --- @param ctx lsp.HandlerContext
+  return function(_, result, ctx)
     if not result then
       return
     end
@@ -482,9 +536,17 @@ local function make_call_hierarchy_handler(direction)
     for _, call_hierarchy_call in pairs(result) do
       --- @type lsp.CallHierarchyItem
       local call_hierarchy_item = call_hierarchy_call[direction]
+      local filename = nil
+      local bufnr = nil
+      if direction == 'from' then
+        filename = vim.uri.to_fname(call_hierarchy_item.uri)
+      else
+        bufnr = ctx.bufnr
+      end
       for _, range in pairs(call_hierarchy_call.fromRanges) do
         table.insert(items, {
-          filename = assert(vim.uri_to_fname(call_hierarchy_item.uri)),
+          filename = filename,
+          bufnr = bufnr,
           text = call_hierarchy_item.name,
           lnum = range.start.line + 1,
           col = range.start.character + 1,
@@ -498,19 +560,23 @@ end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#callHierarchy_incomingCalls
-RCS[ms.callHierarchy_incomingCalls] = make_call_hierarchy_handler('from')
+---@diagnostic disable-next-line: deprecated
+RCS['callHierarchy/incomingCalls'] = make_call_hierarchy_handler('from')
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#callHierarchy_outgoingCalls
-RCS[ms.callHierarchy_outgoingCalls] = make_call_hierarchy_handler('to')
+---@diagnostic disable-next-line: deprecated
+RCS['callHierarchy/outgoingCalls'] = make_call_hierarchy_handler('to')
 
 --- Displays type hierarchy in the quickfix window.
 local function make_type_hierarchy_handler()
-  --- @param result lsp.TypeHierarchyItem[]
+  --- @param result lsp.TypeHierarchyItem[]?
+  --- @param ctx lsp.HandlerContext
   return function(_, result, ctx, _)
     if not result then
       return
     end
+    --- @param item lsp.TypeHierarchyItem
     local function format_item(item)
       if not item.detail or #item.detail == 0 then
         return item.name
@@ -520,16 +586,13 @@ local function make_type_hierarchy_handler()
     local client = assert(vim.lsp.get_client_by_id(ctx.client_id))
     local items = {}
     for _, type_hierarchy_item in pairs(result) do
-      local col = util._get_line_byte_from_position(
-        ctx.bufnr,
-        type_hierarchy_item.range.start,
-        client.offset_encoding
-      )
+      local pos =
+        vim.pos.lsp(assert(ctx.bufnr), type_hierarchy_item.range.start, client.offset_encoding)
       table.insert(items, {
-        filename = assert(vim.uri_to_fname(type_hierarchy_item.uri)),
+        filename = vim.uri.to_fname(type_hierarchy_item.uri),
         text = format_item(type_hierarchy_item),
-        lnum = type_hierarchy_item.range.start.line + 1,
-        col = col + 1,
+        lnum = pos.row + 1,
+        col = pos.col + 1,
       })
     end
     vim.fn.setqflist({}, ' ', { title = 'LSP type hierarchy', items = items })
@@ -539,11 +602,13 @@ end
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#typeHierarchy_incomingCalls
-RCS[ms.typeHierarchy_subtypes] = make_type_hierarchy_handler()
+---@diagnostic disable-next-line: deprecated
+RCS['typeHierarchy/subtypes'] = make_type_hierarchy_handler()
 
 --- @deprecated remove in 0.13
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#typeHierarchy_outgoingCalls
-RCS[ms.typeHierarchy_supertypes] = make_type_hierarchy_handler()
+---@diagnostic disable-next-line: deprecated
+RCS['typeHierarchy/supertypes'] = make_type_hierarchy_handler()
 
 --- @see: https://microsoft.github.io/language-server-protocol/specifications/specification-current/#window_logMessage
 --- @param params lsp.LogMessageParams
@@ -571,27 +636,13 @@ end
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#window_showMessage
 --- @param params lsp.ShowMessageParams
 NSC['window/showMessage'] = function(_, params, ctx)
-  local message_type = params.type
-  local message = params.message
-  local client_id = ctx.client_id
-  local client = vim.lsp.get_client_by_id(client_id)
-  local client_name = client and client.name or string.format('id=%d', client_id)
-  if not client then
-    err_message('LSP[', client_name, '] client has shut down after sending ', message)
-  end
-  if message_type == protocol.MessageType.Error then
-    err_message('LSP[', client_name, '] ', message)
-  else
-    message = ('LSP[%s][%s] %s\n'):format(client_name, protocol.MessageType[message_type], message)
-    api.nvim_echo({ { message } }, true, { err = true })
-  end
-  return params
+  return show_message_notification(params, ctx)
 end
 
 --- @private
 --- @see # https://microsoft.github.io/language-server-protocol/specifications/specification-current/#window_showDocument
 --- @param params lsp.ShowDocumentParams
-RSC[ms.window_showDocument] = function(_, params, ctx)
+RSC['window/showDocument'] = function(_, params, ctx)
   local uri = params.uri
 
   if params.external then
@@ -620,30 +671,41 @@ RSC[ms.window_showDocument] = function(_, params, ctx)
     return vim.NIL
   end
 
-  local location = {
-    uri = uri,
-    range = params.selection,
-  }
-
-  local success = util.show_document(location, client.offset_encoding, {
+  local success = util._show_document(uri, params.selection, client.offset_encoding, {
     reuse_win = true,
     focus = params.takeFocus,
   })
   return { success = success or false }
 end
 
+---@see https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#codeLens_refresh
+RSC['workspace/codeLens/refresh'] = function(err, result, ctx)
+  return vim.lsp.codelens.on_refresh(err, result, ctx)
+end
+
+---@see https://microsoft.github.io/language-server-protocol/specification/#diagnostic_refresh
+RSC['workspace/diagnostic/refresh'] = function(err, result, ctx)
+  return vim.lsp.diagnostic.on_refresh(err, result, ctx)
+end
+
+---@see https://microsoft.github.io/language-server-protocol/specification/#workspace_foldingRange_refresh
+RSC['workspace/foldingRange/refresh'] = function(err, result, ctx)
+  return vim.lsp._folding_range.on_refresh(err, result, ctx)
+end
+
 ---@see https://microsoft.github.io/language-server-protocol/specification/#workspace_inlayHint_refresh
-RSC[ms.workspace_inlayHint_refresh] = function(err, result, ctx)
+RSC['workspace/inlayHint/refresh'] = function(err, result, ctx)
   return vim.lsp.inlay_hint.on_refresh(err, result, ctx)
 end
 
 ---@see https://microsoft.github.io/language-server-protocol/specifications/specification-current/#semanticTokens_refreshRequest
-RSC[ms.workspace_semanticTokens_refresh] = function(err, result, ctx)
+RSC['workspace/semanticTokens/refresh'] = function(err, result, ctx)
   return vim.lsp.semantic_tokens._refresh(err, result, ctx)
 end
 
 --- @nodoc
 --- @type table<string, lsp.Handler>
+---@diagnostic disable-next-line: deprecated
 M = vim.tbl_extend('force', M, RSC, NSC, RCS)
 
 -- Add boilerplate error validation and logging for all of these.

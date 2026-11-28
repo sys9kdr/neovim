@@ -2,15 +2,13 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
 local tt = require('test.functional.testterm')
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear, eq, api = n.clear, t.eq, n.api
 local feed = n.feed
+local command = n.command
 local feed_data = tt.feed_data
 local enter_altscreen = tt.enter_altscreen
 local exit_altscreen = tt.exit_altscreen
-
-if t.skip(t.is_os('win')) then
-  return
-end
 
 describe(':terminal altscreen', function()
   local screen
@@ -36,15 +34,32 @@ describe(':terminal altscreen', function()
       line7                                             |
       line8                                             |
       ^                                                  |
-      {3:-- TERMINAL --}                                    |
+      {5:-- TERMINAL --}                                    |
     ]])
     enter_altscreen()
     screen:expect([[
                                                         |*5
       ^                                                  |
-      {3:-- TERMINAL --}                                    |
+      {5:-- TERMINAL --}                                    |
     ]])
     eq(10, api.nvim_buf_line_count(0))
+  end)
+
+  it('preserves contents with winbar when switching from buffer with signcolumn', function()
+    command('setglobal signcolumn=yes')
+    command('setlocal winbar=terminal')
+    screen:expect({ any = 'rows: 5, cols: 50' })
+    -- rightmost chars YZ would be lost without #42681
+    feed_data(('X'):rep(48) .. 'YZ')
+    screen:expect([[
+      {5:terminal                                          }|
+                                                        |*3
+      rows: 5, cols: 50                                 |
+      XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXY^Z|
+      {5:-- TERMINAL --}                                    |
+    ]])
+    command('enew | buffer #')
+    screen:expect_unchanged()
   end)
 
   it('wont clear lines already in the scrollback', function()
@@ -56,12 +71,14 @@ describe(':terminal altscreen', function()
       line3                                             |
                                                         |*3
     ]])
+    -- ED 3 is no-op in altscreen
+    feed_data('\027[3J')
+    screen:expect_unchanged()
   end)
 
-  describe('on exit', function()
-    before_each(exit_altscreen)
-
-    it('restores buffer state', function()
+  describe('restores buffer state', function()
+    local function test_exit_altscreen_restores_buffer_state()
+      exit_altscreen()
       screen:expect([[
         line4                                             |
         line5                                             |
@@ -69,7 +86,7 @@ describe(':terminal altscreen', function()
         line7                                             |
         line8                                             |
         ^                                                  |
-        {3:-- TERMINAL --}                                    |
+        {5:-- TERMINAL --}                                    |
       ]])
       feed('<c-\\><c-n>gg')
       screen:expect([[
@@ -81,6 +98,20 @@ describe(':terminal altscreen', function()
         line5                                             |
                                                           |
       ]])
+    end
+
+    it('after exit', function()
+      test_exit_altscreen_restores_buffer_state()
+    end)
+
+    it('after ED 2 and ED 3 and exit', function()
+      feed_data('\027[H\027[2J\027[3J')
+      screen:expect([[
+        ^                                                  |
+                                                          |*5
+        {5:-- TERMINAL --}                                    |
+      ]])
+      test_exit_altscreen_restores_buffer_state()
     end)
   end)
 
@@ -104,7 +135,7 @@ describe(':terminal altscreen', function()
         line15                                            |
         line16                                            |
         ^                                                  |
-        {3:-- TERMINAL --}                                    |
+        {5:-- TERMINAL --}                                    |
       ]])
     end)
 
@@ -133,7 +164,7 @@ describe(':terminal altscreen', function()
                                                           |*2
         rows: 4, cols: 50                                 |
         ^                                                  |
-        {3:-- TERMINAL --}                                    |
+        {5:-- TERMINAL --}                                    |
       ]])
     end
 
@@ -156,12 +187,18 @@ describe(':terminal altscreen', function()
       end)
 
       it('restore buffer state', function()
-        screen:expect([[
+        screen:expect(t.is_os('win') and [[
+          line6                                             |
+          line7                                             |
+          line8                                             |
+          ^                                                  |
+          {5:-- TERMINAL --}                                    |
+        ]] or [[
           line5                                             |
           line6                                             |
           line7                                             |
           ^line8                                             |
-          {3:-- TERMINAL --}                                    |
+          {5:-- TERMINAL --}                                    |
         ]])
       end)
     end)

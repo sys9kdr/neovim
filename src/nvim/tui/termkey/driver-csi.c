@@ -7,9 +7,7 @@
 #include "nvim/tui/termkey/termkey-internal.h"
 #include "nvim/tui/termkey/termkey_defs.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "tui/termkey/driver-csi.c.generated.h"
-#endif
+#include "tui/termkey/driver-csi.c.generated.h"
 
 // There are 64 codes 0x40 - 0x7F
 static int keyinfo_initialised = 0;
@@ -28,6 +26,10 @@ static TermKeyResult handle_csi_ss3_full(TermKey *tk, TermKeyKey *key, int cmd,
                                          TermKeyCsiParam *params, int nparams)
 {
   TermKeyResult result = TERMKEY_RES_KEY;
+
+  if (cmd < 0x40 || cmd >= 0x80) {
+    return TERMKEY_RES_NONE;
+  }
 
   if (nparams > 1 && params[1].param != NULL) {
     int arg = 0;
@@ -327,6 +329,12 @@ TermKeyResult termkey_interpret_mouse(TermKey *tk, const TermKeyKey *key, TermKe
     btn = code + 4 - 64;
     break;
 
+  case 128:
+  case 129:
+    *event = drag ? TERMKEY_MOUSE_DRAG : TERMKEY_MOUSE_PRESS;
+    btn = code + 8 - 128;
+    break;
+
   default:
     *event = TERMKEY_MOUSE_UNKNOWN;
   }
@@ -501,7 +509,7 @@ static TermKeyResult parse_csi(TermKey *tk, size_t introlen, size_t *csi_len,
       present = 0;
       argi++;
 
-      if (argi > 16) {
+      if (argi >= 16) {
         break;
       }
     } else if (c >= 0x20 && c <= 0x2f) {
@@ -679,7 +687,7 @@ static int register_keys(void)
   return 1;
 }
 
-void *new_driver_csi(TermKey *tk, const char *term)
+void *new_driver_csi(TermKey *tk, TerminfoEntry *term)
 {
   if (!keyinfo_initialised) {
     if (!register_keys()) {
@@ -746,7 +754,7 @@ static TermKeyResult peekkey_csi_csi(TermKey *tk, TermKeyCsi *csi, size_t introl
 
   TermKeyResult result = TERMKEY_RES_NONE;
 
-  // We know from the logic above that cmd must be >= 0x40 and < 0x80
+  // We know from the logic above that (cmd & 0xff) must be >= 0x40 and < 0x80
   if (csi_handlers[(cmd & 0xff) - 0x40]) {
     result = (*csi_handlers[(cmd & 0xff) - 0x40])(tk, key, (int)cmd, params, (int)nparams);
   }
@@ -863,7 +871,7 @@ static TermKeyResult peekkey_ctrlstring(TermKey *tk, TermKeyCsi *csi, size_t int
   }
 
 #ifdef DEBUG
-  fprintf(stderr, "Found a control string: %*s",
+  fprintf(stderr, "Found a control string: %.*s",
           str_end - introlen, tk->buffer + tk->buffstart + introlen);
 #endif
 
@@ -884,8 +892,22 @@ static TermKeyResult peekkey_ctrlstring(TermKey *tk, TermKeyCsi *csi, size_t int
   strncpy(csi->saved_string, (char *)tk->buffer + tk->buffstart + introlen, len);  // NOLINT(runtime/printf)
   csi->saved_string[len] = 0;
 
-  key->type = (CHARAT(introlen - 1) & 0x1f) == 0x10
-              ? TERMKEY_TYPE_DCS : TERMKEY_TYPE_OSC;
+  char type = CHARAT(introlen - 1) & 0x1f;
+  switch (type) {
+  case 0x10:
+    key->type = TERMKEY_TYPE_DCS;
+    break;
+  case 0x1d:
+    key->type = TERMKEY_TYPE_OSC;
+    break;
+  case 0x1f:
+    key->type = TERMKEY_TYPE_APC;
+    break;
+  default:
+    // Unreachable
+    abort();
+  }
+
   key->code.number = csi->saved_string_id;
   key->modifiers = 0;
 
@@ -912,6 +934,7 @@ TermKeyResult peekkey_csi(TermKey *tk, void *info, TermKeyKey *key, int force, s
 
     case 0x50:  // ESC-prefixed DCS
     case 0x5d:  // ESC-prefixed OSC
+    case 0x5f:  // ESC-prefixed APC
       return peekkey_ctrlstring(tk, csi, 2, key, force, nbytep);
 
     case 0x5b:  // ESC-prefixed CSI

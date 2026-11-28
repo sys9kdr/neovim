@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "nvim/event/defs.h"  // IWYU pragma: keep
+#include "nvim/os/os_defs.h"
 #include "nvim/types_defs.h"
 
 static inline Proc proc_init(Loop *loop, ProcType type, void *data)
@@ -21,14 +22,17 @@ static inline Proc proc_init(Loop *loop, ProcType type, void *data)
     .argv = NULL,
     .exepath = NULL,
     .in = { .closed = false },
-    .out = { .s.closed = false },
-    .err = { .s.closed = false },
+    .out = { .s.closed = false, .s.fd = STDOUT_FILENO },
+    .err = { .s.closed = false, .s.fd = STDERR_FILENO },
     .cb = NULL,
+    .state_cb = NULL,
     .closed = false,
     .internal_close_cb = NULL,
     .internal_exit_cb = NULL,
     .detach = false,
     .fwd_err = false,
+    .interrupt = false,
+    .stdio_noinherit = false,
   };
 }
 
@@ -44,6 +48,4 @@ static inline bool proc_is_stopped(Proc *proc)
   return exited || (proc->stopped_time != 0);
 }
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "event/proc.h.generated.h"
-#endif
+#include "event/proc.h.generated.h"

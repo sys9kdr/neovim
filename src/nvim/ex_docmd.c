@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -13,7 +14,11 @@
 
 #include "auto/config.h"
 #include "nvim/api/private/defs.h"
+#include "nvim/api/private/dispatch.h"
 #include "nvim/api/private/helpers.h"
+#include "nvim/api/ui.h"
+#include "nvim/api/vim.h"
+#include "nvim/api/vimscript.h"
 #include "nvim/arglist.h"
 #include "nvim/ascii_defs.h"
 #include "nvim/autocmd.h"
@@ -21,21 +26,30 @@
 #include "nvim/buffer.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/change.h"
+#include "nvim/channel.h"
 #include "nvim/charset.h"
+#include "nvim/clipboard.h"
 #include "nvim/cmdexpand.h"
 #include "nvim/cmdexpand_defs.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
 #include "nvim/debugger.h"
+#include "nvim/dialog.h"
 #include "nvim/digraph.h"
 #include "nvim/drawscreen.h"
-#include "nvim/edit.h"
 #include "nvim/errors.h"
-#include "nvim/eval.h"
+#include "nvim/eval/fs.h"
+#include "nvim/eval/funcs.h"
 #include "nvim/eval/typval.h"
 #include "nvim/eval/typval_defs.h"
 #include "nvim/eval/userfunc.h"
+#include "nvim/eval/vars.h"
+#include "nvim/eval/window.h"
+#include "nvim/eval_defs.h"
 #include "nvim/event/loop.h"
 #include "nvim/event/multiqueue.h"
+#include "nvim/event/proc.h"
+#include "nvim/event/socket.h"
 #include "nvim/ex_cmds.h"
 #include "nvim/ex_cmds2.h"
 #include "nvim/ex_cmds_defs.h"
@@ -48,12 +62,12 @@
 #include "nvim/fold.h"
 #include "nvim/garray.h"
 #include "nvim/garray_defs.h"
-#include "nvim/getchar.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/highlight_defs.h"
 #include "nvim/highlight_group.h"
 #include "nvim/input.h"
+#include "nvim/insert.h"
 #include "nvim/keycodes.h"
 #include "nvim/lua/executor.h"
 #include "nvim/macros_defs.h"
@@ -67,9 +81,10 @@
 #include "nvim/message.h"
 #include "nvim/mouse.h"
 #include "nvim/move.h"
+#include "nvim/msgpack_rpc/channel.h"
+#include "nvim/msgpack_rpc/server.h"
 #include "nvim/normal.h"
 #include "nvim/normal_defs.h"
-#include "nvim/ops.h"
 #include "nvim/option.h"
 #include "nvim/option_defs.h"
 #include "nvim/option_vars.h"
@@ -78,6 +93,9 @@
 #include "nvim/os/input.h"
 #include "nvim/os/os.h"
 #include "nvim/os/os_defs.h"
+#ifdef MSWIN
+# include "nvim/os/os_win_console.h"
+#endif
 #include "nvim/os/shell.h"
 #include "nvim/path.h"
 #include "nvim/plines.h"
@@ -98,6 +116,7 @@
 #include "nvim/tag.h"
 #include "nvim/types_defs.h"
 #include "nvim/ui.h"
+#include "nvim/ui_client.h"
 #include "nvim/undo.h"
 #include "nvim/undo_defs.h"
 #include "nvim/usercmd.h"
@@ -127,7 +146,6 @@ static const char e_no_script_file_name_to_substitute_for_script[]
   = N_("E1274: No script file name to substitute for \"<script>\"");
 
 static int quitmore = 0;
-static bool ex_pressedreturn = false;
 
 // Struct for storing a line inside a while/for loop
 typedef struct {
@@ -164,14 +182,10 @@ struct dbg_stuff {
   except_T *current_exception;
 };
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "ex_docmd.c.generated.h"
-#endif
+#include "ex_docmd.c.generated.h"
 
 // Declare cmdnames[].
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "ex_cmds_defs.generated.h"
-#endif
+#include "ex_cmds_defs.generated.h"
 
 static char dollar_command[2] = { '$', 0 };
 
@@ -243,81 +257,10 @@ static bool is_other_file(int fnum, char *ffname)
       && *curbuf->b_sfname != NUL) {
     // This occurs with unsaved buffers. In which case `ffname`
     // actually corresponds to curbuf->b_sfname
-    return path_fnamecmp(ffname, curbuf->b_sfname) != 0;
+    return !path_equal(ffname, curbuf->b_sfname, kPathCmpLiteral);
   }
 
   return otherfile(ffname);
-}
-
-/// Repeatedly get commands for Ex mode, until the ":vi" command is given.
-void do_exmode(void)
-{
-  exmode_active = true;
-  State = MODE_NORMAL;
-  may_trigger_modechanged();
-
-  // When using ":global /pat/ visual" and then "Q" we return to continue
-  // the :global command.
-  if (global_busy) {
-    return;
-  }
-
-  int save_msg_scroll = msg_scroll;
-  RedrawingDisabled++;  // don't redisplay the window
-  no_wait_return++;  // don't wait for return
-
-  msg(_("Entering Ex mode.  Type \"visual\" to go to Normal mode."), 0);
-  while (exmode_active) {
-    // Check for a ":normal" command and no more characters left.
-    if (ex_normal_busy > 0 && typebuf.tb_len == 0) {
-      exmode_active = false;
-      break;
-    }
-    msg_scroll = true;
-    need_wait_return = false;
-    ex_pressedreturn = false;
-    ex_no_reprint = false;
-    varnumber_T changedtick = buf_get_changedtick(curbuf);
-    int prev_msg_row = msg_row;
-    linenr_T prev_line = curwin->w_cursor.lnum;
-    cmdline_row = msg_row;
-    do_cmdline(NULL, getexline, NULL, 0);
-    lines_left = Rows - 1;
-
-    if ((prev_line != curwin->w_cursor.lnum
-         || changedtick != buf_get_changedtick(curbuf)) && !ex_no_reprint) {
-      if (curbuf->b_ml.ml_flags & ML_EMPTY) {
-        emsg(_(e_empty_buffer));
-      } else {
-        if (ex_pressedreturn) {
-          // Make sure the message overwrites the right line and isn't throttled.
-          msg_scroll_flush();
-          // go up one line, to overwrite the ":<CR>" line, so the
-          // output doesn't contain empty lines.
-          msg_row = prev_msg_row;
-          if (prev_msg_row == Rows - 1) {
-            msg_row--;
-          }
-        }
-        msg_col = 0;
-        print_line_no_prefix(curwin->w_cursor.lnum, false, false);
-        msg_clr_eos();
-      }
-    } else if (ex_pressedreturn && !ex_no_reprint) {  // must be at EOF
-      if (curbuf->b_ml.ml_flags & ML_EMPTY) {
-        emsg(_(e_empty_buffer));
-      } else {
-        emsg(_("E501: At end-of-file"));
-      }
-    }
-  }
-
-  RedrawingDisabled--;
-  no_wait_return--;
-  redraw_all_later(UPD_NOT_VALID);
-  update_screen();
-  need_wait_return = false;
-  msg_scroll = save_msg_scroll;
 }
 
 /// Print the executed command for when 'verbose' is set.
@@ -403,6 +346,7 @@ int do_cmdline(char *cmdline, LineGetter fgetline, void *cookie, int flags)
   bool msg_didout_before_start = false;
   int count = 0;                        // line number count
   bool did_inc = false;                 // incremented RedrawingDisabled
+  bool did_block = false;               // emitted cmdline_block event
   int retval = OK;
   cstack_T cstack = {                   // conditional stack
     .cs_idx = -1,
@@ -570,16 +514,20 @@ int do_cmdline(char *cmdline, LineGetter fgetline, void *cookie, int flags)
 
     // 2. If no line given, get an allocated line with fgetline().
     if (next_cmdline == NULL) {
-      // Need to set msg_didout for the first line after an ":if",
-      // otherwise the ":if" will be overwritten.
+      int indent = cstack.cs_idx < 0 ? 0 : (cstack.cs_idx + 1) * 2;
+
       if (count == 1 && getline_equal(fgetline, cookie, getexline)) {
+        if (ui_has(kUICmdline)) {
+          // Emit cmdline_block event for loop/conditional block.
+          ui_ext_cmdline_block_append(0, last_cmdline);
+          did_block = true;
+        }
+        // Need to set msg_didout for the first line after an ":if",
+        // otherwise the ":if" will be overwritten.
         msg_didout = true;
       }
-      if (fgetline == NULL
-          || (next_cmdline = fgetline(':', cookie,
-                                      cstack.cs_idx <
-                                      0 ? 0 : (cstack.cs_idx + 1) * 2,
-                                      true)) == NULL) {
+
+      if (fgetline == NULL || (next_cmdline = fgetline(':', cookie, indent, true)) == NULL) {
         // Don't call wait_return() for aborted command line.  The NULL
         // returned for the end of a sourced file or executed function
         // doesn't do this.
@@ -590,6 +538,12 @@ int do_cmdline(char *cmdline, LineGetter fgetline, void *cookie, int flags)
         break;
       }
       used_getline = true;
+
+      // Emit all but the first cmdline_block event immediately; waiting until after
+      // command execution would mess up event ordering with nested command lines.
+      if (ui_has(kUICmdline) && count > 0 && getline_equal(fgetline, cookie, getexline)) {
+        ui_ext_cmdline_block_append((size_t)indent, next_cmdline);
+      }
 
       // Keep the first typed line.  Clear it when more lines are typed.
       if (flags & DOCMD_KEEPLINE) {
@@ -677,8 +631,7 @@ int do_cmdline(char *cmdline, LineGetter fgetline, void *cookie, int flags)
 
       // If the command was typed, remember it for the ':' register.
       // Do this AFTER executing the command to make :@: work.
-      if (getline_equal(fgetline, cookie, getexline)
-          && new_last_cmdline != NULL) {
+      if (getline_equal(fgetline, cookie, getexline) && new_last_cmdline != NULL) {
         xfree(last_cmdline);
         last_cmdline = new_last_cmdline;
         new_last_cmdline = NULL;
@@ -936,6 +889,10 @@ int do_cmdline(char *cmdline, LineGetter fgetline, void *cookie, int flags)
     }
   }
 
+  if (did_block) {
+    ui_ext_cmdline_block_leave();
+  }
+
   did_endif = false;    // in case do_cmdline used recursively
 
   do_cmdline_end();
@@ -948,6 +905,7 @@ void handle_did_throw(void)
   assert(current_exception != NULL);
   char *p = NULL;
   msglist_T *messages = NULL;
+  ESTACK_CHECK_DECLARATION;
 
   // If the uncaught exception is a user exception, report it as an
   // error.  If it is an error exception, display the saved error
@@ -969,6 +927,7 @@ void handle_did_throw(void)
   }
 
   estack_push(ETYPE_EXCEPT, current_exception->throw_name, current_exception->throw_lnum);
+  ESTACK_CHECK_SETUP;
   current_exception->throw_name = NULL;
 
   discard_current_exception();              // uses IObuff if 'verbose'
@@ -993,6 +952,7 @@ void handle_did_throw(void)
     xfree(p);
   }
   xfree(SOURCING_NAME);
+  ESTACK_CHECK_NOW;
   estack_pop();
 }
 
@@ -1116,14 +1076,24 @@ static int compute_buffer_local_count(cmd_addr_T addr_type, linenr_T lnum, int o
 
 /// @return  the window number of "win" or,
 ///          the number of windows if "win" is NULL
-static int current_win_nr(const win_T *win)
+static int current_win_nr(const win_T *win, exarg_T *cmdarg)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
+  // Whether to also match hidden / non-focusable windows (in current tab).
+  bool nonnr = cmdarg != NULL && cmdarg->cmdidx != CMD_quit;
   int nr = 0;
 
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-    nr++;
+    // only include non-hidden and focusable windows
+    // (so ui2 windows are excluded)
+    bool include_this = nonnr || win_has_winnr(wp, curtab);
+    nr += include_this;
+
     if (wp == win) {
+      // same as in win_id2win()
+      if (!include_this) {
+        return 0;
+      }
       break;
     }
   }
@@ -1143,8 +1113,8 @@ static int current_tab_nr(tabpage_T *tab)
   return nr;
 }
 
-#define CURRENT_WIN_NR current_win_nr(curwin)
-#define LAST_WIN_NR current_win_nr(NULL)
+#define CURRENT_WIN_NR current_win_nr(curwin, NULL)
+#define LAST_WIN_NR(cmdarg) current_win_nr(NULL, (cmdarg))
 #define CURRENT_TAB_NR current_tab_nr(curtab)
 #define LAST_TAB_NR current_tab_nr(NULL)
 
@@ -1345,7 +1315,7 @@ void set_cmd_dflall_range(exarg_T *eap)
     eap->line2 = lastbuf->b_fnum;
     break;
   case ADDR_WINDOWS:
-    eap->line2 = LAST_WIN_NR;
+    eap->line2 = LAST_WIN_NR(eap);
     break;
   case ADDR_TABS:
     eap->line2 = LAST_TAB_NR;
@@ -1383,8 +1353,9 @@ static void parse_register(exarg_T *eap)
       // Do not allow register = for user commands
       && (!IS_USER_CMDIDX(eap->cmdidx) || *eap->arg != '=')
       && !((eap->argt & EX_COUNT) && ascii_isdigit(*eap->arg))) {
-    if (valid_yank_reg(*eap->arg, (eap->cmdidx != CMD_put
-                                   && !IS_USER_CMDIDX(eap->cmdidx)))) {
+    if (valid_yank_reg(*eap->arg,
+                       (!IS_USER_CMDIDX(eap->cmdidx)
+                        && eap->cmdidx != CMD_put && eap->cmdidx != CMD_iput))) {
       eap->regname = (uint8_t)(*eap->arg++);
       // for '=' register: accept the rest of the line as an expression
       if (eap->arg[-1] == '=' && eap->arg[0] != NUL) {
@@ -1465,54 +1436,85 @@ bool is_cmd_ni(cmdidx_T cmdidx)
                                      || cmdnames[cmdidx].cmd_func == ex_script_ni);
 }
 
+// Find the command name after skipping range specifiers.
+static char *find_excmd_after_range(exarg_T *eap)
+{
+  // Save location after command modifiers.
+  char *cmd = eap->cmd;
+  eap->cmd = skip_range(eap->cmd, NULL);
+  char *p = find_ex_command(eap, NULL);
+  eap->cmd = cmd;  // Restore original position for address parsing
+  return p;
+}
+
+// Set the forceit flag based on the presence of '!' after the command.
+static bool parse_bang(const exarg_T *eap, char **p)
+{
+  if (**p == '!'
+      && eap->cmdidx != CMD_substitute
+      && eap->cmdidx != CMD_smagic
+      && eap->cmdidx != CMD_snomagic) {
+    (*p)++;
+    return true;
+  }
+  return false;
+}
+
+/// Check if command expects expression arguments that need special parsing
+bool cmd_has_expr_args(cmdidx_T cmdidx)
+{
+  return cmdidx == CMD_execute
+         || cmdidx == CMD_echo
+         || cmdidx == CMD_echon
+         || cmdidx == CMD_echomsg
+         || cmdidx == CMD_echoerr;
+}
+
 /// Parse command line and return information about the first command.
 /// If parsing is done successfully, need to free cmod_filter_pat and cmod_filter_regmatch.regprog
 /// after calling, usually done using undo_cmdmod() or execute_cmd().
 ///
 /// @param cmdline Command line string
 /// @param[out] eap Ex command arguments
-/// @param[out] cmdinfo Command parse information
+/// @param[out] cmod Command modifiers
 /// @param[out] errormsg Error message, if any
+/// @param skipmods Skip modifiers, nextcmd, register and count. Keep leading
+///                 whitespace of the arguments.
 ///
 /// @return Success or failure
-bool parse_cmdline(char *cmdline, exarg_T *eap, CmdParseInfo *cmdinfo, const char **errormsg)
+bool parse_cmdline(char **cmdline, exarg_T *eap, cmdmod_T *cmod, const char **errormsg,
+                   bool skipmods)
 {
   char *after_modifier = NULL;
   bool retval = false;
-  // parsing the command modifiers may set ex_pressedreturn
-  const bool save_ex_pressedreturn = ex_pressedreturn;
   // parsing the command range may require moving the cursor
   const pos_T save_cursor = curwin->w_cursor;
   // parsing the command range may set the last search pattern
   save_last_search_pattern();
 
-  // Initialize cmdinfo
-  CLEAR_POINTER(cmdinfo);
+  // Initialize cmod
+  CLEAR_POINTER(cmod);
 
   // Initialize eap
   *eap = (exarg_T){
     .line1 = 1,
     .line2 = 1,
-    .cmd = cmdline,
-    .cmdlinep = &cmdline,
+    .cmd = *cmdline,
+    .cmdlinep = cmdline,
     .ea_getline = NULL,
     .cookie = NULL,
   };
 
-  // Parse command modifiers
-  if (parse_command_modifiers(eap, errormsg, &cmdinfo->cmdmod, false) == FAIL) {
+  char *orig_cmd = eap->cmd;
+  // Continue after modifiers without a command, not after an invalid modifier.
+  int result = skipmods ? OK : parse_command_modifiers(eap, errormsg, cmod, false);
+  after_modifier = eap->cmd;
+  if (result == FAIL && (*errormsg != NULL || after_modifier == orig_cmd)) {
     goto end;
   }
-  after_modifier = eap->cmd;
 
-  // Save location after command modifiers
-  char *cmd = eap->cmd;
-  // Skip ranges to find command name since we need the command to know what kind of range it uses
-  eap->cmd = skip_range(eap->cmd, NULL);
-  if (*eap->cmd == '*') {
-    eap->cmd = skipwhite(eap->cmd + 1);
-  }
-  char *p = find_ex_command(eap, NULL);
+  // We need the command name to know what kind of range it uses.
+  char *p = find_excmd_after_range(eap);
   if (p == NULL) {
     *errormsg = _(e_ambiguous_use_of_user_defined_command);
     goto end;
@@ -1520,59 +1522,87 @@ bool parse_cmdline(char *cmdline, exarg_T *eap, CmdParseInfo *cmdinfo, const cha
 
   // Set command address type and parse command range
   set_cmd_addr_type(eap, p);
-  eap->cmd = cmd;
   if (parse_cmd_address(eap, errormsg, true) == FAIL) {
     goto end;
   }
 
   // Skip colon and whitespace
   eap->cmd = skip_colon_white(eap->cmd, true);
-  // Fail if command is a comment or if command doesn't exist
-  if (*eap->cmd == NUL || *eap->cmd == '"') {
+  // Fail if command is a comment
+  if (*eap->cmd == '"') {
     goto end;
   }
+  // Fail only if: empty command AND no range AND no modifier
+  if (*eap->cmd == NUL && eap->addr_count == 0 && after_modifier == *cmdline) {
+    goto end;
+  }
+
+  // Allow range-only (:1) or modifier-only (:aboveleft) commands.
+  if (*eap->cmd == NUL && eap->cmdidx == CMD_SIZE) {
+    eap->arg = eap->cmd;
+    if (eap->addr_count > 0) {
+      eap->argt = EX_RANGE;
+    } else {
+      eap->argt = 0;
+      eap->addr_type = ADDR_NONE;
+    }
+    retval = true;
+    goto end;
+  }
+
   // Fail if command is invalid
   if (eap->cmdidx == CMD_SIZE) {
     xstrlcpy(IObuff, _(e_not_an_editor_command), IOSIZE);
     // If the modifier was parsed OK the error must be in the following command
-    char *cmdname = after_modifier ? after_modifier : cmdline;
+    char *cmdname = after_modifier ? after_modifier : *cmdline;
     append_command(cmdname);
     *errormsg = IObuff;
     goto end;
   }
 
   // Correctly set 'forceit' for commands
-  if (*p == '!' && eap->cmdidx != CMD_substitute
-      && eap->cmdidx != CMD_smagic && eap->cmdidx != CMD_snomagic) {
-    p++;
-    eap->forceit = true;
-  } else {
-    eap->forceit = false;
-  }
+  eap->forceit = parse_bang(eap, &p);
 
   // Parse arguments.
   if (!IS_USER_CMDIDX(eap->cmdidx)) {
     eap->argt = cmdnames[(int)eap->cmdidx].cmd_argt;
   }
-  // Skip to start of argument.
-  // Don't do this for the ":!" command, because ":!! -l" needs the space.
-  if (eap->cmdidx == CMD_bang) {
-    eap->arg = p;
+  if (skipmods) {
+    // Only skip the space before the arguments, the rest belongs to them.
+    eap->arg = p + (*p == ' ');
   } else {
-    eap->arg = skipwhite(p);
+    // Skip to start of argument.
+    // Don't do this for the ":!" command, because ":!! -l" needs the space.
+    eap->arg = eap->cmdidx == CMD_bang ? p : skipwhite(p);
   }
 
   // Don't treat ":r! filter" like a bang
-  if (eap->cmdidx == CMD_read) {
-    if (eap->forceit) {
-      eap->forceit = false;                     // :r! filter
-    }
+  if (eap->cmdidx == CMD_read && eap->forceit) {
+    eap->forceit = false;  // :r! filter
   }
 
   // Check for '|' to separate commands and '"' to start comments.
   // Don't do this for ":read !cmd" and ":write !cmd".
-  if ((eap->argt & EX_TRLBAR)) {
+  if (!skipmods && (eap->argt & EX_TRLBAR)) {
     separate_nextcmd(eap);
+  } else if (!skipmods && cmd_has_expr_args(eap->cmdidx)) {
+    // For commands without EX_TRLBAR, check for '|' separator
+    // by skipping over expressions (including string literals)
+    char *arg = eap->arg;
+    while (*arg != NUL && *arg != '|' && *arg != '\n') {
+      char *start = arg;
+      emsg_skip++;
+      skip_expr(&arg, NULL);
+      emsg_skip--;
+      // If skip_expr didn't advance, move forward to avoid infinite loop
+      if (arg == start) {
+        arg++;
+      }
+    }
+    if (*arg == '|' || *arg == '\n') {
+      eap->nextcmd = check_nextcmd(arg);
+      *arg = NUL;
+    }
   }
   // Fail if command doesn't support bang but is used with a bang
   if (!(eap->argt & EX_BANG) && eap->forceit) {
@@ -1590,9 +1620,11 @@ bool parse_cmdline(char *cmdline, exarg_T *eap, CmdParseInfo *cmdinfo, const cha
   }
 
   // Parse register and count
-  parse_register(eap);
-  if (parse_count(eap, errormsg, false) == FAIL) {
-    goto end;
+  if (!skipmods) {
+    parse_register(eap);
+    if (parse_count(eap, errormsg, false) == FAIL) {
+      goto end;
+    }
   }
 
   // Remove leading whitespace and colon from next command
@@ -1601,19 +1633,14 @@ bool parse_cmdline(char *cmdline, exarg_T *eap, CmdParseInfo *cmdinfo, const cha
   }
 
   // Set the "magic" values (characters that get treated specially)
-  if (eap->argt & EX_XFILE) {
-    cmdinfo->magic.file = true;
-  }
-  if (eap->argt & EX_TRLBAR) {
-    cmdinfo->magic.bar = true;
-  }
+  eap->magic.file = eap->argt & EX_XFILE;
+  eap->magic.bar = eap->argt & EX_TRLBAR;
 
   retval = true;
 end:
   if (!retval) {
-    undo_cmdmod(&cmdinfo->cmdmod);
+    undo_cmdmod(cmod);
   }
-  ex_pressedreturn = save_ex_pressedreturn;
   curwin->w_cursor = save_cursor;
   restore_last_search_pattern();
   return retval;
@@ -1722,9 +1749,9 @@ static int execute_cmd0(int *retv, exarg_T *eap, const char **errormsg, bool pre
 /// Does not do any validation of the Ex command arguments.
 ///
 /// @param eap Ex-command arguments
-/// @param cmdinfo Command parse information
+/// @param cmod Command modifiers
 /// @param preview Execute command preview callback instead of actual command
-int execute_cmd(exarg_T *eap, CmdParseInfo *cmdinfo, bool preview)
+int execute_cmd(exarg_T *eap, cmdmod_T *cmod, bool preview)
 {
   int retv = 0;
   if (do_cmdline_start() == FAIL) {
@@ -1735,23 +1762,18 @@ int execute_cmd(exarg_T *eap, CmdParseInfo *cmdinfo, bool preview)
   const char *errormsg = NULL;
 
   cmdmod_T save_cmdmod = cmdmod;
-  cmdmod = cmdinfo->cmdmod;
+  cmdmod = *cmod;
 
   // Apply command modifiers
   apply_cmdmod(&cmdmod);
 
   if (!MODIFIABLE(curbuf) && (eap->argt & EX_MODIFY)
       // allow :put in terminals
-      && !(curbuf->terminal && eap->cmdidx == CMD_put)) {
+      && !(curbuf->terminal && (eap->cmdidx == CMD_put || eap->cmdidx == CMD_iput))) {
     errormsg = _(e_modifiable);
     goto end;
   }
   if (!IS_USER_CMDIDX(eap->cmdidx)) {
-    if (cmdwin_type != 0 && !(eap->argt & EX_CMDWIN)) {
-      // Command not allowed in the command line window
-      errormsg = _(e_cmdwin);
-      goto end;
-    }
     if (text_locked() && !(eap->argt & EX_LOCK_OK)) {
       // Command not allowed when text is locked
       errormsg = _(get_text_locked_msg());
@@ -1762,7 +1784,7 @@ int execute_cmd(exarg_T *eap, CmdParseInfo *cmdinfo, bool preview)
   // Do allow ":checktime" (it is postponed).
   // Do allow ":edit" (check for an argument later).
   // Do allow ":file" with no arguments
-  if (!(eap->argt & EX_CMDWIN)
+  if (!(eap->argt & EX_BUFLOCK_OK)
       && eap->cmdidx != CMD_checktime
       && eap->cmdidx != CMD_edit
       && !(eap->cmdidx == CMD_file && *eap->arg == NUL)
@@ -1772,6 +1794,10 @@ int execute_cmd(exarg_T *eap, CmdParseInfo *cmdinfo, bool preview)
   }
 
   correct_range(eap);
+  if (eap->cmdidx == CMD_SIZE && eap->addr_count > 0) {
+    errormsg = ex_range_without_command(eap);
+    goto end;
+  }
 
   if (((eap->argt & EX_WHOLEFOLD) || eap->addr_count >= 2) && !global_busy
       && eap->addr_type == ADDR_LINES) {
@@ -1865,6 +1891,13 @@ static bool skip_cmd(const exarg_T *eap)
     case CMD_function:
       break;
 
+    // commands that read a block of lines
+    case CMD_append:
+    case CMD_change:
+    case CMD_insert:
+    case CMD_loadkeymap:
+      break;
+
     // Commands that handle '|' themselves.  Check: A command should
     // either have the EX_TRLBAR flag, appear in this list or appear in
     // the list at ":help :bar".
@@ -1928,7 +1961,6 @@ static bool skip_cmd(const exarg_T *eap)
     case CMD_throw:
     case CMD_tilde:
     case CMD_topleft:
-    case CMD_trust:
     case CMD_unlet:
     case CMD_unlockvar:
     case CMD_verbose:
@@ -2018,13 +2050,7 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
   // 3. Skip over the range to find the command. Let "p" point to after it.
   //
   // We need the command to know what kind of range it uses.
-  char *cmd = ea.cmd;
-  ea.cmd = skip_range(ea.cmd, NULL);
-  if (*ea.cmd == '*') {
-    ea.cmd = skipwhite(ea.cmd + 1);
-  }
-  char *p = find_ex_command(&ea, NULL);
-
+  char *p = find_excmd_after_range(&ea);
   profile_cmd(&ea, cstack, fgetline, cookie);
 
   if (!exiting) {
@@ -2053,7 +2079,6 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
   // is equal to the lower.
   set_cmd_addr_type(&ea, p);
 
-  ea.cmd = cmd;
   if (parse_cmd_address(&ea, &errormsg, false) == FAIL) {
     goto doend;
   }
@@ -2084,13 +2109,13 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
   if (p != NULL && ea.cmdidx == CMD_SIZE && !ea.skip
       && ASCII_ISUPPER(*ea.cmd)
       && has_event(EVENT_CMDUNDEFINED)) {
-    p = ea.cmd;
-    while (ASCII_ISALNUM(*p)) {
-      p++;
+    char *cmdname = ea.cmd;
+    while (ASCII_ISALNUM(*cmdname)) {
+      cmdname++;
     }
-    p = xmemdupz(ea.cmd, (size_t)(p - ea.cmd));
-    int ret = apply_autocmds(EVENT_CMDUNDEFINED, p, p, true, NULL);
-    xfree(p);
+    cmdname = xmemdupz(ea.cmd, (size_t)(cmdname - ea.cmd));
+    int ret = apply_autocmds(EVENT_CMDUNDEFINED, cmdname, cmdname, true, NULL);
+    xfree(cmdname);
     // If the autocommands did something and didn't cause an error, try
     // finding the command again.
     p = (ret && !aborting()) ? find_ex_command(&ea, NULL) : ea.cmd;
@@ -2123,14 +2148,8 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
   // set when Not Implemented
   const int ni = is_cmd_ni(ea.cmdidx);
 
-  // Forced commands.
-  ea.forceit = *p == '!'
-               && ea.cmdidx != CMD_substitute
-               && ea.cmdidx != CMD_smagic
-               && ea.cmdidx != CMD_snomagic;
-  if (ea.forceit) {
-    p++;
-  }
+  // Determine if command has forceit flag ('!')
+  ea.forceit = parse_bang(&ea, &p);
 
   // 6. Parse arguments.  Then check for errors.
   if (!IS_USER_CMDIDX(ea.cmdidx)) {
@@ -2145,18 +2164,13 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
     }
     if (!MODIFIABLE(curbuf) && (ea.argt & EX_MODIFY)
         // allow :put in terminals
-        && (!curbuf->terminal || ea.cmdidx != CMD_put)) {
+        && !(curbuf->terminal && (ea.cmdidx == CMD_put || ea.cmdidx == CMD_iput))) {
       // Command not allowed in non-'modifiable' buffer
       errormsg = _(e_modifiable);
       goto doend;
     }
 
     if (!IS_USER_CMDIDX(ea.cmdidx)) {
-      if (cmdwin_type != 0 && !(ea.argt & EX_CMDWIN)) {
-        // Command not allowed in the command line window
-        errormsg = _(e_cmdwin);
-        goto doend;
-      }
       if (text_locked() && !(ea.argt & EX_LOCK_OK)) {
         // Command not allowed when text is locked
         errormsg = _(get_text_locked_msg());
@@ -2168,7 +2182,7 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
     // Do allow ":checktime" (it is postponed).
     // Do allow ":edit" (check for an argument later).
     // Do allow ":file" with no arguments (check for an argument later).
-    if (!(ea.argt & EX_CMDWIN)
+    if (!(ea.argt & EX_BUFLOCK_OK)
         && ea.cmdidx != CMD_checktime
         && ea.cmdidx != CMD_edit
         && ea.cmdidx != CMD_file
@@ -2197,7 +2211,7 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
     // When global command is busy, don't ask, will fail below.
     if (!global_busy && ea.line1 > ea.line2) {
       if (msg_silent == 0) {
-        if ((flags & DOCMD_VERBOSE) || exmode_active) {
+        if ((flags & DOCMD_VERBOSE) || silent_mode) {
           errormsg = _("E493: Backwards range given");
           goto doend;
         }
@@ -2304,12 +2318,7 @@ static char *do_one_cmd(char **cmdlinep, int flags, cstack_T *cstack, LineGetter
     // Also do this for ":read !cmd", ":write !cmd" and ":global".
     // Any others?
     for (char *s = ea.arg; *s; s++) {
-      // Remove one backslash before a newline, so that it's possible to
-      // pass a newline to the shell and also a newline that is preceded
-      // with a backslash.  This makes it impossible to end a shell
-      // command in a backslash, but that doesn't appear useful.
-      // Halving the number of backslashes is incompatible with previous
-      // versions.
+      // Remove one backslash before a newline.
       if (*s == '\\' && s[1] == '\n') {
         STRMOVE(s, s + 1);
       } else if (*s == '\n') {
@@ -2414,16 +2423,15 @@ static char ex_error_buf[MSG_BUF_LEN];
 /// @return an error message with argument included.
 /// Uses a static buffer, only the last error will be kept.
 /// "msg" will be translated, caller should use N_().
-char *ex_errmsg(const char *const msg, const char *const arg)
-  FUNC_ATTR_NONNULL_ALL
+char *ex_errmsg(const char *const msg, ...)
+  FUNC_ATTR_NONNULL_ALL FUNC_ATTR_PRINTF(1, 2)
 {
-  vim_snprintf(ex_error_buf, MSG_BUF_LEN, _(msg), arg);
+  va_list ap;
+  va_start(ap, msg);
+  vim_vsnprintf(ex_error_buf, MSG_BUF_LEN, _(msg), ap);
+  va_end(ap);
   return ex_error_buf;
 }
-
-/// The "+" string used in place of an empty command in Ex mode.
-/// This string is used in pointer comparison.
-static char exmode_plus[] = "+";
 
 /// Handle a range without a command.
 /// Returns an error message on failure.
@@ -2431,7 +2439,7 @@ static char *ex_range_without_command(exarg_T *eap)
 {
   char *errormsg = NULL;
 
-  if (*eap->cmd == '|' || (exmode_active && eap->cmd != exmode_plus + 1)) {
+  if (*eap->cmd == '|') {
     eap->cmdidx = CMD_print;
     eap->argt = EX_RANGE | EX_COUNT | EX_TRLBAR;
     if ((errormsg = invalid_range(eap)) == NULL) {
@@ -2458,11 +2466,9 @@ static char *ex_range_without_command(exarg_T *eap)
 /// Parse and skip over command modifiers:
 /// - update eap->cmd
 /// - store flags in "cmod".
-/// - Set ex_pressedreturn for an empty command line.
 ///
 /// @param skip_only      if false, undo_cmdmod() must be called later to free
-///                       any cmod_filter_pat and cmod_filter_regmatch.regprog,
-///                       and ex_pressedreturn may be set.
+///                       any cmod_filter_pat and cmod_filter_regmatch.regprog.
 /// @param[out] errormsg  potential error message.
 ///
 /// Call apply_cmdmod() to get the side effects of the modifiers:
@@ -2474,7 +2480,24 @@ static char *ex_range_without_command(exarg_T *eap)
 /// @return  FAIL when the command is not to be executed.
 int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod, bool skip_only)
 {
+  char *orig_cmd = eap->cmd;
+  char *cmd_start = NULL;
+  bool has_visual_range = false;
   CLEAR_POINTER(cmod);
+
+  if (strncmp(eap->cmd, "'<,'>", 5) == 0) {
+    // The automatically inserted Visual area range is skipped, so that
+    // typing ":cmdmod cmd" in Visual mode works without having to move the
+    // range to after the modifiers. The command will be "'<,'>cmdmod cmd",
+    // parse "cmdmod cmd" and then put back "'<,'>" before "cmd" below.
+    // Only skip '<,'>' if there's a command after it
+    const char *p = skipwhite(eap->cmd + 5);
+    if (*p != NUL && *p != '|') {
+      eap->cmd += 5;
+      cmd_start = eap->cmd;
+      has_visual_range = true;
+    }
+  }
 
   // Repeat until no more command modifiers are found.
   while (true) {
@@ -2482,16 +2505,6 @@ int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod,
            || *eap->cmd == '\t'
            || *eap->cmd == ':') {
       eap->cmd++;
-    }
-
-    // in ex mode, an empty line works like :+
-    if (*eap->cmd == NUL && exmode_active
-        && getline_equal(eap->ea_getline, eap->cookie, getexline)
-        && curwin->w_cursor.lnum < curbuf->b_ml.ml_line_count) {
-      eap->cmd = exmode_plus;
-      if (!skip_only) {
-        ex_pressedreturn = true;
-      }
     }
 
     // ignore comment and empty lines
@@ -2508,9 +2521,6 @@ int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod,
       return FAIL;
     }
     if (*eap->cmd == NUL) {
-      if (!skip_only) {
-        ex_pressedreturn = true;
-      }
       return FAIL;
     }
 
@@ -2588,6 +2598,8 @@ int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod,
         break;
       }
       if (!skip_only) {
+        xfree(cmod->cmod_filter_pat);
+        vim_regfree(cmod->cmod_filter_regmatch.regprog);
         cmod->cmod_filter_pat = xstrdup(reg_pat);
         cmod->cmod_filter_regmatch.regprog = vim_regcomp(reg_pat, RE_MAGIC);
         if (cmod->cmod_filter_regmatch.regprog == NULL) {
@@ -2713,6 +2725,21 @@ int parse_command_modifiers(exarg_T *eap, const char **errormsg, cmdmod_T *cmod,
     break;
   }
 
+  if (has_visual_range) {
+    if (eap->cmd > cmd_start) {
+      // Move the '<,'> range to after the modifiers and insert a colon.
+      // Since the modifiers have been parsed put the colon on top of the
+      // space: "'<,'>mod cmd" -> "mod:'<,'>cmd
+      // Put eap->cmd after the colon.
+      memmove(cmd_start - 5, cmd_start, (size_t)(eap->cmd - cmd_start));
+      eap->cmd -= 5;
+      memmove(eap->cmd - 1, ":'<,'>", 6);
+    } else {
+      // No modifiers, move the pointer back.
+      eap->cmd = orig_cmd;
+    }
+  }
+
   return OK;
 }
 
@@ -2752,7 +2779,7 @@ void apply_cmdmod(cmdmod_T *cmod)
     // Set 'eventignore' to "all".
     // First save the existing option value for restoring it later.
     cmod->cmod_save_ei = xstrdup(p_ei);
-    set_option_direct(kOptEventignore, STATIC_CSTR_AS_OPTVAL("all"), 0, SID_NONE);
+    set_option_direct(kOptEventignore, STATIC_CSTR_AS_OBJ("all"), 0, SID_NONE);
   }
 }
 
@@ -2772,7 +2799,7 @@ void undo_cmdmod(cmdmod_T *cmod)
 
   if (cmod->cmod_save_ei != NULL) {
     // Restore 'eventignore' to the value before ":noautocmd".
-    set_option_direct(kOptEventignore, CSTR_AS_OPTVAL(cmod->cmod_save_ei), 0, SID_NONE);
+    set_option_direct(kOptEventignore, CSTR_AS_OBJ(cmod->cmod_save_ei), 0, SID_NONE);
     free_string_option(cmod->cmod_save_ei);
     cmod->cmod_save_ei = NULL;
   }
@@ -2857,7 +2884,7 @@ int parse_cmd_address(exarg_T *eap, const char **errormsg, bool silent)
           if (IS_USER_CMDIDX(eap->cmdidx)) {
             eap->line1 = 1;
             eap->line2 = eap->addr_type == ADDR_WINDOWS
-                         ? LAST_WIN_NR : LAST_TAB_NR;
+                         ? LAST_WIN_NR(false) : LAST_TAB_NR;
           } else {
             // there is no Vim command which uses '%' and
             // ADDR_WINDOWS or ADDR_TABS
@@ -2968,7 +2995,7 @@ bool checkforcmd(char **pp, const char *cmd, int len)
   int i;
 
   for (i = 0; cmd[i] != NUL; i++) {
-    if ((cmd)[i] != (*pp)[i]) {
+    if (cmd[i] != (*pp)[i]) {
       break;
     }
   }
@@ -3011,13 +3038,16 @@ static void append_command(const char *cmd)
 }
 
 /// Return true and set "*idx" if "p" points to a one letter command.
-/// - The 'k' command can directly be followed by any character.
+/// - The 'k' command can directly be followed by any character
+///          but :keepa[lt] is another command, as are :keepj[umps],
+///          :kee[pmarks] and :keepp[atterns].
 /// - The 's' command can be followed directly by 'c', 'g', 'i', 'I' or 'r'
 ///          but :sre[wind] is another command, as are :scr[iptnames],
 ///          :scs[cope], :sim[alt], :sig[ns] and :sil[ent].
 static int one_letter_cmd(const char *p, cmdidx_T *idx)
 {
-  if (*p == 'k') {
+  if (p[0] == 'k'
+      && (p[1] != 'e' || (p[1] == 'e' && p[2] != 'e'))) {
     *idx = CMD_k;
     return true;
   }
@@ -3050,6 +3080,9 @@ char *find_ex_command(exarg_T *eap, int *full)
   char *p = eap->cmd;
   if (one_letter_cmd(p, &eap->cmdidx)) {
     p++;
+    if (full != NULL) {
+      *full = true;
+    }
   } else {
     while (ASCII_ISALPHA(*p)) {
       p++;
@@ -3072,7 +3105,7 @@ char *find_ex_command(exarg_T *eap, int *full)
       // :delete with the 'l' flag.  Same for 'p'.
       int i;
       for (i = 0; i < len; i++) {
-        if (eap->cmd[i] != ("delete")[i]) {
+        if (eap->cmd[i] != "delete"[i]) {
           break;
         }
       }
@@ -3139,6 +3172,14 @@ char *find_ex_command(exarg_T *eap, int *full)
     }
   }
 
+  // Force ":ho" to be unresolved.  Without this, find_ex_command()
+  // matches it to CMD_horizontal (the only "ho*" entry), which makes
+  // fullcommand("ho") return "horizontal" even though ":ho" cannot be
+  // used as the modifier (cmdmods[] requires 3 chars, "hor").
+  if (eap->cmdidx == CMD_horizontal && p - eap->cmd == 2) {
+    eap->cmdidx = CMD_SIZE;
+  }
+
   return p;
 }
 
@@ -3183,6 +3224,11 @@ int modifier_len(char *cmd)
     p = skipwhite(skipdigits(cmd + 1));
   }
   for (int i = 0; i < (int)ARRAY_SIZE(cmdmods); i++) {
+    // cmdmod_info_tab[] is sorted by name: once the first letter is past
+    // the command's first letter no later entry can match.
+    if (cmdmods[i].name[0] > *p) {
+      break;
+    }
     int j;
     for (j = 0; p[j] != NUL; j++) {
       if (p[j] != cmdmods[i].name[j]) {
@@ -3312,12 +3358,7 @@ char *skip_range(const char *cmd, int *ctx)
         *ctx = EXPAND_NOTHING;
       }
     } else if (*cmd == '/' || *cmd == '?') {
-      unsigned delim = (unsigned)(*cmd++);
-      while (*cmd != NUL && *cmd != (char)delim) {
-        if (*cmd++ == '\\' && *cmd != NUL) {
-          cmd++;
-        }
-      }
+      cmd = skip_regexp((char *)cmd + 1, (uint8_t)(*cmd), p_magic);
       if (*cmd == NUL && ctx != NULL) {
         *ctx = EXPAND_NOTHING;
       }
@@ -3329,6 +3370,11 @@ char *skip_range(const char *cmd, int *ctx)
 
   // Skip ":" and white space.
   cmd = skip_colon_white(cmd, false);
+
+  // Skip "*" used for Visual range.
+  if (*cmd == '*') {
+    cmd = skipwhite(cmd + 1);
+  }
 
   return (char *)cmd;
 }
@@ -3355,9 +3401,9 @@ static const char *addr_error(cmd_addr_T addr_type)
 /// @param errormsg       Error message, if any
 ///
 /// @return               MAXLNUM when no Ex address was found.
-static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool skip, bool silent,
-                            int to_other_file, int address_count, const char **errormsg)
-  FUNC_ATTR_NONNULL_ALL
+linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool skip, bool silent,
+                     int to_other_file, int address_count, const char **errormsg)
+  FUNC_ATTR_NONNULL_ARG(2, 8)
 {
   int c;
   int i;
@@ -3413,7 +3459,7 @@ static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool
         lnum = curbuf->b_ml.ml_line_count;
         break;
       case ADDR_WINDOWS:
-        lnum = LAST_WIN_NR;
+        lnum = LAST_WIN_NR(eap);
         break;
       case ADDR_ARGUMENTS:
         lnum = ARGCOUNT;
@@ -3498,7 +3544,7 @@ static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool
         goto error;
       }
       if (skip) {                       // skip "/pat/"
-        cmd = skip_regexp(cmd, c, magic_isset());
+        cmd = skip_regexp(cmd, c, p_magic);
         if (*cmd == c) {
           cmd++;
         }
@@ -3521,9 +3567,9 @@ static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool
         // line, and can match anywhere in the
         // next/previous line.
         curwin->w_cursor.col = (c == '/' && curwin->w_cursor.lnum > 0) ? MAXCOL : 0;
-        searchcmdlen = 0;
-        flags = silent ? 0 : SEARCH_HIS | SEARCH_MSG;
-        if (!do_search(NULL, c, c, cmd, strlen(cmd), 1, flags, NULL)) {
+        Search.cmdlen = 0;
+        flags = silent ? SEARCH_KEEP : SEARCH_HIS | SEARCH_MSG;
+        if (!do_search(NULL, c, c, cmd, strlen(cmd), 1, flags, p_magic, NULL)) {
           curwin->w_cursor = pos;
           cmd = NULL;
           goto error;
@@ -3531,7 +3577,7 @@ static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool
         lnum = curwin->w_cursor.lnum;
         curwin->w_cursor = pos;
         // adjust command string pointer
-        cmd += searchcmdlen;
+        cmd += Search.cmdlen;
       }
       break;
 
@@ -3560,7 +3606,7 @@ static linenr_T get_address(exarg_T *eap, char **ptr, cmd_addr_T addr_type, bool
         pos.coladd = 0;
         if (searchit(curwin, curbuf, &pos, NULL,
                      *cmd == '?' ? BACKWARD : FORWARD,
-                     "", 0, 1, SEARCH_MSG, i, NULL) != FAIL) {
+                     "", 0, 1, SEARCH_MSG, i, p_magic, NULL) != FAIL) {
           lnum = pos.lnum;
         } else {
           cmd = NULL;
@@ -3715,8 +3761,9 @@ char *invalid_range(exarg_T *eap)
   if (eap->argt & EX_RANGE) {
     switch (eap->addr_type) {
     case ADDR_LINES:
-      if (eap->line2 > (curbuf->b_ml.ml_line_count
-                        + (eap->cmdidx == CMD_diffget))) {
+      if (eap->line2 >
+          (curbuf->b_ml.ml_line_count
+           + (eap->cmdidx == CMD_diffget || eap->cmdidx == CMD_diffput))) {
         return _(e_invrange);
       }
       break;
@@ -3756,7 +3803,7 @@ char *invalid_range(exarg_T *eap)
       }
       break;
     case ADDR_WINDOWS:
-      if (eap->line2 > LAST_WIN_NR) {
+      if (eap->line2 > LAST_WIN_NR(eap)) {
         return _(e_invrange);
       }
       break;
@@ -3874,7 +3921,7 @@ int expand_filename(exarg_T *eap, char **cmdlinep, const char **errormsgp)
   // Decide to expand wildcards *before* replacing '%', '#', etc.  If
   // the file name contains a wildcard it should not cause expanding.
   // (it will be expanded anyway if there is a wildcard before replacing).
-  bool has_wildcards = path_has_wildcard(p);
+  bool has_wildcards = path_has_wildcard(p, true);
   while (*p != NUL) {
     // Skip over `=expr`, wildcards in it are not expanded.
     if (p[0] == '`' && p[1] == '=') {
@@ -3975,8 +4022,9 @@ int expand_filename(exarg_T *eap, char **cmdlinep, const char **errormsgp)
       // if there are still wildcards present.
       if (vim_strchr(eap->arg, '$') != NULL
           || vim_strchr(eap->arg, '~') != NULL) {
-        expand_env_esc(eap->arg, NameBuff, MAXPATHL, true, true, NULL);
-        has_wildcards = path_has_wildcard(NameBuff);
+        expand_env_esc(eap->arg, NameBuff, MAXPATHL, (char *)(" \t" PATH_ESC_WILDCARDS), true,
+                       NULL);
+        has_wildcards = path_has_wildcard(NameBuff, true);
         p = NameBuff;
       } else {
         p = NULL;
@@ -4012,6 +4060,8 @@ int expand_filename(exarg_T *eap, char **cmdlinep, const char **errormsgp)
       }
       repl_cmdline(eap, eap->arg, strlen(eap->arg), p, cmdlinep);
       xfree(p);
+    } else {
+      TO_SLASH(eap->arg);
     }
   }
   return OK;
@@ -4116,7 +4166,7 @@ void separate_nextcmd(exarg_T *eap)
                || *p == '\n') {
       // We remove the '\' before the '|', unless EX_CTRLV is used
       // AND 'b' is present in 'cpoptions'.
-      if ((vim_strchr(p_cpo, CPO_BAR) == NULL
+      if ((vim_strchr(p_cpo, kCpoBar) == NULL
            || !(eap->argt & EX_CTRLV)) && *(p - 1) == '\\') {
         STRMOVE(p - 1, p);  // remove the '\'
         p--;
@@ -4134,7 +4184,7 @@ void separate_nextcmd(exarg_T *eap)
 }
 
 /// get + command from ex argument
-static char *getargcmd(char **argp)
+char *getargcmd(char **argp)
 {
   char *arg = *argp;
   char *command = NULL;
@@ -4209,7 +4259,7 @@ static char *get_bad_name(expand_T *xp FUNC_ATTR_UNUSED, int idx)
 /// Get "++opt=arg" argument.
 ///
 /// @return  FAIL or OK.
-static int getargopt(exarg_T *eap)
+int getargopt(exarg_T *eap)
 {
   char *arg = eap->arg + 2;
   int *pp = NULL;
@@ -4233,14 +4283,14 @@ static int getargopt(exarg_T *eap)
   }
 
   // ":read ++edit file"
-  if (strncmp(arg, "edit", 4) == 0) {
+  if (strncmp(arg, "edit", 4) == 0 && !ASCII_ISALPHA(arg[4])) {
     eap->read_edit = true;
     eap->arg = skipwhite(arg + 4);
     return OK;
   }
 
   // ":write ++p foo/bar/file
-  if (strncmp(arg, "p", 1) == 0) {
+  if (arg[0] == 'p' && !ASCII_ISALPHA(arg[1])) {
     eap->mkdir_p = true;
     eap->arg = skipwhite(arg + 1);
     return OK;
@@ -4632,8 +4682,8 @@ static int check_more(bool message, bool forceit)
         }
         return FAIL;
       }
-      semsg(NGETTEXT("E173: %" PRId64 " more file to edit",
-                     "E173: %" PRId64 " more files to edit", n), (int64_t)n);
+      semsg(NGETTEXT("E173: %d more file to edit",
+                     "E173: %d more files to edit", n), n);
       quitmore = 2;                 // next try to quit is allowed
     }
     return FAIL;
@@ -4660,6 +4710,7 @@ static void ex_colorscheme(exarg_T *eap)
     emsg_off--;
     xfree(expr);
 
+    msg_ext_set_kind("list_cmd");
     if (p != NULL) {
       msg(p, 0);
       xfree(p);
@@ -4681,14 +4732,19 @@ static void ex_highlight(exarg_T *eap)
 
 /// Call this function if we thought we were going to exit, but we won't
 /// (because of an error).  May need to restore the terminal mode.
-void not_exiting(void)
+void not_exiting(bool save_exiting)
 {
-  exiting = false;
+  exiting = save_exiting;
+  set_vim_var_string(VV_EXITREASON, NULL, -1);
 }
 
 bool before_quit_autocmds(win_T *wp, bool quit_all, bool forceit)
 {
-  apply_autocmds(EVENT_QUITPRE, NULL, NULL, false, wp->w_buffer);
+  // Set v:exitreason if not already set (e.g. by :restart).
+  if (*get_vim_var_str(VV_EXITREASON) == NUL) {
+    set_vim_var_string(VV_EXITREASON, S_LEN("quit"));
+  }
+  apply_autocmds_win(EVENT_QUITPRE, NULL, NULL, false, wp->w_buffer, wp);
 
   // Bail out when autocommands closed the window.
   // Refuse to quit when the buffer in the last window is being closed (can
@@ -4696,6 +4752,7 @@ bool before_quit_autocmds(win_T *wp, bool quit_all, bool forceit)
   if (!win_valid(wp)
       || curbuf_locked()
       || (wp->w_buffer->b_nwindows == 1 && wp->w_buffer->b_locked > 0)) {
+    set_vim_var_string(VV_EXITREASON, NULL, -1);
     return true;
   }
 
@@ -4708,6 +4765,7 @@ bool before_quit_autocmds(win_T *wp, bool quit_all, bool forceit)
     if (!win_valid(wp)
         || curbuf_locked()
         || (curbuf->b_nwindows == 1 && curbuf->b_locked > 0)) {
+      set_vim_var_string(VV_EXITREASON, NULL, -1);
       return true;
     }
   }
@@ -4719,10 +4777,6 @@ bool before_quit_autocmds(win_T *wp, bool quit_all, bool forceit)
 /// ":{nr}quit": quit window {nr}
 static void ex_quit(exarg_T *eap)
 {
-  if (cmdwin_type != 0) {
-    cmdwin_result = Ctrl_C;
-    return;
-  }
   // Don't quit while editing the command line.
   if (text_locked()) {
     text_locked_msg();
@@ -4753,6 +4807,7 @@ static void ex_quit(exarg_T *eap)
     return;
   }
 
+  bool save_exiting = exiting;
   // If there is only one relevant window we will exit.
   if (check_more(false, eap->forceit) == OK && only_one_window()) {
     exiting = true;
@@ -4763,7 +4818,7 @@ static void ex_quit(exarg_T *eap)
                         | CCGD_EXCMD))
       || check_more(true, eap->forceit) == FAIL
       || (only_one_window() && check_changed_any(eap->forceit, true))) {
-    not_exiting();
+    not_exiting(save_exiting);
   } else {
     // quit last window
     // Note: only_one_window() returns true, even so a help window is
@@ -4774,7 +4829,7 @@ static void ex_quit(exarg_T *eap)
     if (only_one_window() && (ONE_WINDOW || eap->addr_count == 0)) {
       getout(0);
     }
-    not_exiting();
+    not_exiting(save_exiting);
     // close window; may free buffer
     win_close(wp, !buf_hide(wp->w_buffer) || eap->forceit, eap->forceit);
   }
@@ -4786,7 +4841,7 @@ static void ex_cquit(exarg_T *eap)
 {
   // this does not always pass on the exit code to the Manx compiler. why?
   int status = eap->addr_count > 0 ? (int)eap->line2 : EXIT_FAILURE;
-  ui_call_error_exit(status);
+  ui_call_error_exit(status, NULL_STRING);
   getout(status);
 }
 
@@ -4794,13 +4849,6 @@ static void ex_cquit(exarg_T *eap)
 /// Returns FAIL when quitting should be aborted.
 int before_quit_all(exarg_T *eap)
 {
-  if (cmdwin_type != 0) {
-    cmdwin_result = eap->forceit
-                    ? K_XF1  // open_cmdwin() takes care of this
-                    : K_XF2;
-    return FAIL;
-  }
-
   // Don't quit while editing the command line.
   if (text_locked()) {
     text_locked_msg();
@@ -4815,41 +4863,315 @@ int before_quit_all(exarg_T *eap)
 }
 
 /// ":qall": try to quit all windows
-static void ex_quit_all(exarg_T *eap)
+static void ex_quitall(exarg_T *eap)
 {
   if (before_quit_all(eap) == FAIL) {
     return;
   }
+  bool save_exiting = exiting;
   exiting = true;
   if (eap->forceit || !check_changed_any(false, false)) {
     getout(0);
   }
-  not_exiting();
+  not_exiting(save_exiting);
+}
+
+/// ":exmode": Enter interactive Ex mode.
+static void ex_exmode(exarg_T *eap)
+{
+  if (silent_mode) {
+    return;
+  }
+  if (ex_normal_busy > 0 || global_busy) {
+    // Ex mode cannot run inside ":normal" or ":global"; discard the rest of the command.
+    flush_buffers(FLUSH_TYPEAHEAD);
+    return;
+  }
+  typval_T args[] = { { .v_type = VAR_UNKNOWN } };
+  nlua_call_typval("vim._core.exmode", "open", args, NULL);
+}
+
+/// ":restart": restart the Nvim server (using ":qall!").
+/// ":restart +cmd": restart the Nvim server using ":cmd".
+/// ":restart +cmd <command>": restart the Nvim server using ":cmd" and runs <command> in the new server.
+static void ex_restart(exarg_T *eap)
+{
+  if (!eap->forceit) {
+    dict_T *extra_d = tv_dict_alloc();  // Pass +cmd in the `extra` param of nlua_call_excmd.
+    tv_dict_add_str(extra_d, S_LEN("quit_cmd"), eap->do_ecmd_cmd ? eap->do_ecmd_cmd : "");
+    typval_T extra_tv = { .v_type = VAR_DICT, .vval.v_dict = extra_d };
+    nlua_call_excmd("vim._core.server", "ex_session_restart", eap, &cmdmod, &extra_tv);
+    tv_clear(&extra_tv);
+    return;
+  }
+
+  const char *startreason = "restart!";
+  char *quit_cmd = (eap->do_ecmd_cmd) ? eap->do_ecmd_cmd : "qall";
+  char *after_cmd = eap->arg;
+
+  // XXX: "+:::" is how ex_session_restart() signals that it (recursively) called :restart.
+  if (strequal(quit_cmd, ":::")) {
+    startreason = "restart";
+    if (eap->argc > 1) {
+      eap->args[1][eap->arglens[1]] = NUL;
+      quit_cmd = eap->args[1];
+      after_cmd = eap->argc > 2 ? eap->args[2] : "";
+    } else {
+      semsg(e_restart_failed_cmd_no_quit, quit_cmd);
+      return;
+    }
+  }
+
+  Error err = ERROR_INIT;
+  const bool no_ui = !ui_active();
+  const char *exepath = get_vim_var_str(VV_PROGPATH);
+  const list_T *l = get_vim_var_list(VV_ARGV);
+  int argc = tv_list_len(l);
+
+  char **argv = xcalloc((size_t)argc + 3, sizeof(char *));
+  size_t i = 0;
+  const char *listen_arg = NULL;  // --listen arg given by user, if any.
+
+  // Build args to start the new Nvim, based on the current v:argv.
+  for (const listitem_T *li = l->lv_first; li != NULL; li = li->li_next) {
+    const char *arg = tv_get_string(TV_LIST_ITEM_TV(li));
+    // Drop "-- [files…]". Usually isn't wanted. User can :mksession instead.
+    if (i > 0 && strequal(arg, "--")) {
+      break;
+    }
+    // Drop "-S [file]". It conflicts with :restart and usually isn't wanted for :restart!
+    if (i > 0 && strequal(arg, "-S")) {
+      if (li->li_next != NULL) {
+        const char *next_arg = tv_get_string(TV_LIST_ITEM_TV(li->li_next));
+        if (next_arg[0] != '-') {
+          li = li->li_next;
+        }
+      }
+      continue;
+    }
+    // Drop "-s <scriptfile>": skip the scriptfile arg too.
+    if (i > 0 && strequal(arg, "-s")) {
+      li = li->li_next;
+      continue;
+    }
+    // The address after --listen may be in use by the current server.
+    if (i > 0 && strequal(arg, "--listen")) {
+      const listitem_T *next_li = li->li_next;
+      if (next_li != NULL) {
+        const char *addr = tv_get_string(TV_LIST_ITEM_TV(next_li));
+        if (strstr(addr, ":") || strstr(addr, "/") || strstr(addr, "\\")) {
+          XFREE_CLEAR(listen_arg);
+          listen_arg = TO_SLASH_SAVE(addr);
+#ifdef MSWIN
+          // On Windows, don't pass --listen to new server (named pipe can't be reused immediately).
+          // Instead pass the address via RPC; new server rebinds after startup.
+          li = next_li;
+          continue;
+#endif
+        }
+      }
+    }
+    // Replace `--embed` OR `--headless` with `--embed` or `--embed --headless` once.
+    // Drop stdin ("-") argument.
+    if (i == 0
+        || (!strequal(arg, "--embed") && !strequal(arg, "--headless") && !strequal(arg, "-"))) {
+      argv[i++] = xstrdup(arg);
+      if (i == 1) {
+        argv[i++] = xstrdup("--embed");
+        // Without --headless, embed waits for UI to attach.
+        // Only add --headless when there is no UI.
+        if (no_ui) {
+          argv[i++] = xstrdup("--headless");
+        }
+      }
+    }
+  }
+
+#ifdef MSWIN
+  // On Windows, --listen is omitted from child argv because the named pipe can't be reused immediately.
+  // Recover the canonical address from the Lua module state (set by the previous rebind_after_restart() call),
+  // and keep the current listener alive (new server reclaims it).
+  if (listen_arg == NULL) {
+    Error lua_err = ERROR_INIT;
+    Object rv = NLUA_EXEC_STATIC("return require('vim._core.server').restart_canonical_addr",
+                                 (Array)ARRAY_DICT_INIT, kRetObject, NULL, &lua_err);
+    if (!ERROR_SET(&lua_err) && rv.type == kObjectTypeString && rv.data.string.size > 0) {
+      listen_arg = xstrdup(rv.data.string.data);
+    }
+    api_free_object(rv);
+    api_clear_error(&lua_err);
+  }
+  bool server_stopped = false;
+#else
+  // Stop listening on the --listen address so that the new server can listen.
+  bool server_stopped = listen_arg ? server_stop(listen_arg, true) : false;
+#endif
+
+  dict_T *env = create_environment(NULL, false, false, false, NULL);
+  tv_dict_add_str(env, S_LEN(ENV_STARTREASON), startreason);
+
+  CallbackReader on_err = CALLBACK_READER_INIT;
+#ifdef MSWIN
+  // On Windows, don't forward stderr as it won't work after the current server exits.
+  on_err.fwd_err = false;
+#else
+  // On Unix, stderr fd is inherited, so it works even after the current server exits.
+  on_err.fwd_err = true;
+#endif
+  bool detach = true;
+  varnumber_T exit_status;
+
+  Channel *channel = channel_job_start(argv, exepath,
+                                       CALLBACK_READER_INIT, on_err, CALLBACK_NONE,
+                                       false, true, true, detach, kChannelStdinPipe,
+                                       globaldir, 0, 0, env, &exit_status);
+  if (!channel) {
+    emsg("cannot create a channel job");
+    goto fail_1;
+  }
+
+  // Prevent new server from self-exiting when the channel closes.
+  ArenaMem result_mem = NULL;
+  MAXSIZE_TEMP_DICT(detach_opts, 1);
+  PUT_C(detach_opts, "detach", BOOLEAN_OBJ(true));
+  MAXSIZE_TEMP_ARRAY(detach_args, 2);
+  ADD_C(detach_args, INTEGER_OBJ(0));
+  ADD_C(detach_args, DICT_OBJ(detach_opts));
+  rpc_send_call(channel->id, "nvim_chan_set", detach_args, -1, &result_mem, &err);
+  if (ERROR_SET(&err)) {
+    goto fail_2;
+  }
+  arena_mem_free(result_mem);
+  result_mem = NULL;
+
+  if (*after_cmd != NUL) {
+    // Execute [command] on new server on UIEnter.
+    MAXSIZE_TEMP_DICT(autocmd_opts, 3);
+    PUT_C(autocmd_opts, "once", BOOLEAN_OBJ(true));
+    PUT_C(autocmd_opts, "nested", BOOLEAN_OBJ(true));
+    PUT_C(autocmd_opts, "command", CSTR_AS_OBJ(after_cmd));
+    MAXSIZE_TEMP_ARRAY(autocmd_args, 2);
+    ADD_C(autocmd_args, CSTR_AS_OBJ("UIEnter"));
+    ADD_C(autocmd_args, DICT_OBJ(autocmd_opts));
+    rpc_send_call(channel->id, "nvim_create_autocmd", autocmd_args, -1, &result_mem, &err);
+    if (ERROR_SET(&err)) {
+      goto fail_2;
+    }
+    arena_mem_free(result_mem);
+    result_mem = NULL;
+  }
+
+  // Get the new server's initial address. On Windows this is the temporary self-generated address.
+  MAXSIZE_TEMP_ARRAY(servername_args, 1);
+  ADD_C(servername_args, CSTR_AS_OBJ("servername"));
+  Object result = rpc_send_call(channel->id, "nvim_get_vvar", servername_args, -1, &result_mem,
+                                &err);
+  if (ERROR_SET(&err)) {
+    goto fail_2;
+  }
+  if (result.type != kObjectTypeString || result.data.string.size == 0) {
+    emsg("restart failed: could not get listen address from new server");
+    goto fail_2;
+  }
+  // New server's self-generated address.
+  char *listen_addr = xmemdupz(result.data.string.data, result.data.string.size);
+  arena_mem_free(result_mem);
+  result_mem = NULL;
+
+#ifdef MSWIN
+  if (listen_arg != NULL) {
+    // Tell the new server to reclaim the canonical --listen address once the old listener exits,
+    // then retire the bootstrap address after all UIs have reattached (or timeout).
+    MAXSIZE_TEMP_ARRAY(lua_args, 2);
+    ADD_C(lua_args,
+          CSTR_AS_OBJ("return require('vim._core.server').rebind_after_restart(...)"));
+    MAXSIZE_TEMP_ARRAY(handoff_params, 3);
+    ADD_C(handoff_params, CSTR_AS_OBJ(listen_arg));
+    ADD_C(handoff_params, INTEGER_OBJ((Integer)ui_active()));
+    ADD_C(lua_args, ARRAY_OBJ(handoff_params));
+    rpc_send_call(channel->id, "nvim_exec_lua", lua_args, -1, &result_mem, &err);
+    if (ERROR_SET(&err)) {
+      goto fail_2;
+    }
+    arena_mem_free(result_mem);
+    result_mem = NULL;
+  }
+#endif
+
+  // Send restart event with new listen address to all UIs.
+  // If the new server reused the --listen address (TODO: not on Windows, it rebinds on exit), UI
+  // reconnects through the `addr` (e.g. a tunnel) stored on its channel (nvim_chan_set).
+  bool reuse_addr = listen_arg != NULL && strequal(listen_addr, listen_arg);
+  remote_ui_restart(cstr_as_string(listen_addr), reuse_addr);
+  ui_flush();
+  xfree(listen_addr);
+
+  set_vim_var_string(VV_EXITREASON, startreason, -1);
+
+  char *quit_cmd_copy = NULL;
+
+  // Prepend "confirm " to cmd if :confirm is used
+  if (cmdmod.cmod_flags & CMOD_CONFIRM) {
+    quit_cmd_copy = concat_str("confirm ", quit_cmd);
+    quit_cmd = quit_cmd_copy;
+  }
+  // Try to quit.
+  nvim_command(cstr_as_string(quit_cmd), &err);
+
+  if (ERROR_SET(&err)) {
+    emsg(err.msg);  // Could not exit
+    api_clear_error(&err);
+  } else if (!exiting) {
+    semsg(e_restart_failed_cmd_no_quit, quit_cmd);
+  }
+  xfree(quit_cmd_copy);
+
+fail_2:
+  set_vim_var_string(VV_EXITREASON, NULL, -1);
+  if (ERROR_SET(&err)) {
+    emsg(err.msg);
+    api_clear_error(&err);
+  }
+  arena_mem_free(result_mem);
+  result_mem = NULL;
+
+#ifndef MSWIN
+  // Before killing the new server, close its stderr to avoid polluting the current UI.
+  MAXSIZE_TEMP_ARRAY(chanclose_expr_args, 1);
+  ADD_C(chanclose_expr_args, CSTR_AS_OBJ("chanclose(v:stderr)"));
+  rpc_send_call(channel->id, "nvim_eval", chanclose_expr_args, -1, &result_mem, &err);
+  api_clear_error(&err);
+  arena_mem_free(result_mem);
+#endif
+
+  // Kill the new Nvim server.
+  proc_stop(&channel->stream.proc);
+  if (proc_wait(&channel->stream.proc, -1, NULL) < 0) {
+    emsg("killing new nvim server failed");
+  }
+
+fail_1:
+  // Restart listening on the --listen address.
+  if (server_stopped && server_start(listen_arg) != 0) {
+    semsg("couldn't resume listening on %s", listen_arg);
+  }
+  XFREE_CLEAR(listen_arg);
 }
 
 /// ":close": close current window, unless it is the last one
 static void ex_close(exarg_T *eap)
 {
-  win_T *win = NULL;
-  int winnr = 0;
-  if (cmdwin_type != 0) {
-    cmdwin_result = Ctrl_C;
-  } else if (!text_locked() && !curbuf_locked()) {
+  if (!text_locked() && !curbuf_locked()) {
+    win_T *win;
     if (eap->addr_count == 0) {
-      ex_win_close(eap->forceit, curwin, NULL);
+      win = curwin;
     } else {
-      FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-        winnr++;
-        if (winnr == eap->line2) {
-          win = wp;
-          break;
-        }
-      }
+      win = win_find_nr((int)eap->line2, curtab);
       if (win == NULL) {
         win = lastwin;
       }
-      ex_win_close(eap->forceit, win, NULL);
     }
+    ex_win_close(eap->forceit, win, NULL);
   }
 }
 
@@ -4862,17 +5184,24 @@ static void ex_pclose(exarg_T *eap)
       break;
     }
   }
+
+  win_float_close(kWinPreview);
 }
 
 /// Close window "win" and take care of handling closing the last window for a
 /// modified buffer.
 ///
-/// @param tp  NULL or the tab page "win" is in
+/// @param tp  NULL or the tab page "win" is in, if different from "curtab"
 void ex_win_close(int forceit, win_T *win, tabpage_T *tp)
 {
+  assert(tp == NULL || tp != curtab);
+
   // Never close the autocommand window.
-  if (is_aucmd_win(win)) {
+  if (is_ctx_win(win)) {
     emsg(_(e_autocmd_close));
+    return;
+  }
+  if (!win->w_floating && window_layout_locked(CMD_close)) {
     return;
   }
 
@@ -4898,7 +5227,7 @@ void ex_win_close(int forceit, win_T *win, tabpage_T *tp)
   if (tp == NULL) {
     win_close(win, !need_hide && !buf_hide(buf), forceit);
   } else {
-    win_close_othertab(win, !need_hide && !buf_hide(buf), tp);
+    win_close_othertab(win, !need_hide && !buf_hide(buf), tp, forceit);
   }
 }
 
@@ -4906,13 +5235,12 @@ void ex_win_close(int forceit, win_T *win, tabpage_T *tp)
 /// ":tabclose N": close tab page N.
 static void ex_tabclose(exarg_T *eap)
 {
-  if (cmdwin_type != 0) {
-    cmdwin_result = K_IGNORE;
+  if (first_tabpage->tp_next == NULL) {
+    emsg(_("E784: Cannot close last tab page"));
     return;
   }
 
-  if (first_tabpage->tp_next == NULL) {
-    emsg(_("E784: Cannot close last tab page"));
+  if (window_layout_locked(CMD_tabclose)) {
     return;
   }
 
@@ -4937,13 +5265,12 @@ static void ex_tabclose(exarg_T *eap)
 /// ":tabonly": close all tab pages except the current one
 static void ex_tabonly(exarg_T *eap)
 {
-  if (cmdwin_type != 0) {
-    cmdwin_result = K_IGNORE;
+  if (first_tabpage->tp_next == NULL) {
+    msg(_("Already only one tab page"), 0);
     return;
   }
 
-  if (first_tabpage->tp_next == NULL) {
-    msg(_("Already only one tab page"), 0);
+  if (window_layout_locked(CMD_tabonly)) {
     return;
   }
 
@@ -4977,16 +5304,35 @@ static void ex_tabonly(exarg_T *eap)
 /// Close the current tab page.
 void tabpage_close(int forceit)
 {
+  int done = 0;
+
+  if (window_layout_locked(CMD_tabclose)) {
+    return;
+  }
+
+  trigger_tabclosedpre(curtab);
+  curtab->tp_did_tabclosedpre = true;
+  tabpage_T *const save_curtab = curtab;
+
   // First close all the windows but the current one.  If that worked then
   // close the last window in this tab, that will close it.
-  while (curwin->w_floating) {
+  while (curwin->w_floating && ++done < 1000) {
     ex_win_close(forceit, curwin, NULL);
   }
+  if (done == 1000) {
+    return;
+  }
+
   if (!ONE_WINDOW) {
-    close_others(true, forceit);
+    close_others(true, forceit, true);
   }
   if (ONE_WINDOW) {
     ex_win_close(forceit, curwin, NULL);
+  }
+  if (curtab == save_curtab) {
+    // When closing the tab page failed, reset tp_did_tabclosedpre so that
+    // TabClosedPre behaves consistently on next :close vs :tabclose.
+    curtab->tp_did_tabclosedpre = false;
   }
 }
 
@@ -4999,27 +5345,57 @@ void tabpage_close_other(tabpage_T *tp, int forceit)
   int done = 0;
   char prev_idx[NUMBUFLEN];
 
+  assert(tp != curtab);
+
+  if (window_layout_locked(CMD_SIZE)) {
+    return;
+  }
+
+  trigger_tabclosedpre(tp);
+  tp->tp_did_tabclosedpre = true;
+
   // Limit to 1000 windows, autocommands may add a window while we close
   // one.  OK, so I'm paranoid...
   while (++done < 1000) {
     snprintf(prev_idx, sizeof(prev_idx), "%i", tabpage_index(tp));
     win_T *wp = tp->tp_lastwin;
-    ex_win_close(forceit, wp, tp);
 
-    // Autocommands may delete the tab page under our fingers and we may
-    // fail to close a window with a modified buffer.
-    if (!valid_tabpage(tp) || tp->tp_lastwin == wp) {
+    // Autocommands (including TabClosedPre above) may change the current tab page,
+    // abort a `:tabonly` (etc) if we're now on the tab we're trying to close
+    if (tp == curtab) {
+      done = 1000;
       break;
     }
+    ex_win_close(forceit, wp, tp);
+
+    // Autocommands may delete the tab page under our fingers.
+    if (!valid_tabpage(tp)) {
+      break;
+    }
+
+    // We may fail to close a window with a modified buffer.
+    if (tp->tp_lastwin == wp) {
+      done = 1000;
+      break;
+    }
+  }
+  if (done >= 1000) {
+    // When closing the tab page failed, reset tp_did_tabclosedpre so that
+    // TabClosedPre behaves consistently on next :close vs :tabclose.
+    tp->tp_did_tabclosedpre = false;
+    return;
   }
 }
 
 /// ":only".
 static void ex_only(exarg_T *eap)
 {
-  win_T *wp;
+  if (window_layout_locked(CMD_only)) {
+    return;
+  }
 
   if (eap->addr_count > 0) {
+    win_T *wp;
     linenr_T wnr = eap->line2;
     for (wp = firstwin; --wnr > 0;) {
       if (wp->w_next == NULL) {
@@ -5027,13 +5403,11 @@ static void ex_only(exarg_T *eap)
       }
       wp = wp->w_next;
     }
-  } else {
-    wp = curwin;
+    if (wp != curwin) {
+      win_goto(wp);
+    }
   }
-  if (wp != curwin) {
-    win_goto(wp);
-  }
-  close_others(true, eap->forceit);
+  close_others(true, eap->forceit, false);
 }
 
 static void ex_hide(exarg_T *eap)
@@ -5043,24 +5417,21 @@ static void ex_hide(exarg_T *eap)
     return;
   }
 
+  win_T *win;
   if (eap->addr_count == 0) {
-    win_close(curwin, false, eap->forceit);  // don't free buffer
+    win = curwin;
   } else {
-    int winnr = 0;
-    win_T *win = NULL;
-
-    FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-      winnr++;
-      if (winnr == eap->line2) {
-        win = wp;
-        break;
-      }
-    }
+    win = win_find_nr((int)eap->line2, curtab);
     if (win == NULL) {
       win = lastwin;
     }
-    win_close(win, false, eap->forceit);
   }
+
+  if (!win->w_floating && window_layout_locked(CMD_hide)) {
+    return;
+  }
+
+  win_close(win, false, eap->forceit);  // don't free buffer
 }
 
 /// ":stop" and ":suspend": Suspend Vim.
@@ -5077,16 +5448,13 @@ static void ex_stop(exarg_T *eap)
 /// ":exit", ":xit" and ":wq": Write file and quit the current window.
 static void ex_exit(exarg_T *eap)
 {
-  if (cmdwin_type != 0) {
-    cmdwin_result = Ctrl_C;
-    return;
-  }
   // Don't quit while editing the command line.
   if (text_locked()) {
     text_locked_msg();
     return;
   }
 
+  bool save_exiting = exiting;
   // we plan to exit if there is only one relevant window
   if (check_more(false, eap->forceit) == OK && only_one_window()) {
     exiting = true;
@@ -5098,13 +5466,13 @@ static void ex_exit(exarg_T *eap)
       || before_quit_autocmds(curwin, false, eap->forceit)
       || check_more(true, eap->forceit) == FAIL
       || (only_one_window() && check_changed_any(eap->forceit, false))) {
-    not_exiting();
+    not_exiting(save_exiting);
   } else {
     if (only_one_window()) {
       // quit last window, exit Vim
       getout(0);
     }
-    not_exiting();
+    not_exiting(save_exiting);
     // Quit current window, may free the buffer.
     win_close(curwin, !buf_hide(curwin->w_buffer), eap->forceit);
   }
@@ -5116,22 +5484,19 @@ static void ex_print(exarg_T *eap)
   if (curbuf->b_ml.ml_flags & ML_EMPTY) {
     emsg(_(e_empty_buffer));
   } else {
-    for (; !got_int; os_breakcheck()) {
-      print_line(eap->line1,
+    for (linenr_T line = eap->line1; line <= eap->line2 && !got_int; line_breakcheck()) {
+      print_line(line,
                  (eap->cmdidx == CMD_number || eap->cmdidx == CMD_pound
                   || (eap->flags & EXFLAG_NR)),
-                 eap->cmdidx == CMD_list || (eap->flags & EXFLAG_LIST));
-      if (++eap->line1 > eap->line2) {
-        break;
-      }
+                 eap->cmdidx == CMD_list || (eap->flags & EXFLAG_LIST),
+                 line == eap->line1);
+      line++;
     }
     setpcmark();
     // put cursor at last line
     curwin->w_cursor.lnum = eap->line2;
     beginline(BL_SOL | BL_FIX);
   }
-
-  ex_no_reprint = true;
 }
 
 static void ex_goto(exarg_T *eap)
@@ -5168,14 +5533,6 @@ static void ex_wrongmodifier(exarg_T *eap)
   eap->errmsg = _(e_invcmd);
 }
 
-/// callback function for 'findfunc'
-static Callback ffu_cb;
-
-static Callback *get_findfunc_callback(void)
-{
-  return *curbuf->b_p_ffu != NUL ? &curbuf->b_ffu_cb : &ffu_cb;
-}
-
 /// Call 'findfunc' to obtain a list of file names.
 static list_T *call_findfunc(char *pat, BoolVarValue cmdcomplete)
 {
@@ -5198,7 +5555,7 @@ static list_T *call_findfunc(char *pat, BoolVarValue cmdcomplete)
     current_sctx = *ctx;
   }
 
-  Callback *cb = get_findfunc_callback();
+  Callback *cb = get_findfunc();
   typval_T rettv;
   int retval = callback_call(cb, 2, args, &rettv);
 
@@ -5224,7 +5581,7 @@ static list_T *call_findfunc(char *pat, BoolVarValue cmdcomplete)
 /// Find file names matching "pat" using 'findfunc' and return it in "files".
 /// Used for expanding the :find, :sfind and :tabfind command argument.
 /// Returns OK on success and FAIL otherwise.
-int expand_findfunc(char *pat, char ***files, int *numMatches)
+int expand_findfunc(expand_T *xp, char *pat, char ***files, int *numMatches)
 {
   *numMatches = 0;
   *files = NULL;
@@ -5236,21 +5593,11 @@ int expand_findfunc(char *pat, char ***files, int *numMatches)
 
   int len = tv_list_len(l);
   if (len == 0) {  // empty List
+    tv_list_free(l);
     return FAIL;
   }
 
-  *files = xmalloc(sizeof(char *) * (size_t)len);
-
-  // Copy all the List items
-  int idx = 0;
-  TV_LIST_ITER_CONST(l, li, {
-    if (TV_LIST_ITEM_TV(li)->v_type == VAR_STRING) {
-      (*files)[idx] = xstrdup(TV_LIST_ITEM_TV(li)->vval.v_string);
-      idx++;
-    }
-  });
-
-  *numMatches = idx;
+  expand_process_user_list(l, files, numMatches, xp);
   tv_list_free(l);
 
   return OK;
@@ -5274,9 +5621,14 @@ static char *findfunc_find_file(char *findarg, size_t findarg_len, int count)
     if (count > fname_count) {
       semsg(_(e_no_more_file_str_found_in_path), findarg);
     } else {
-      listitem_T *li = tv_list_find(fname_list, count - 1);
-      if (li != NULL && TV_LIST_ITEM_TV(li)->v_type == VAR_STRING) {
-        ret_fname = xstrdup(TV_LIST_ITEM_TV(li)->vval.v_string);
+      const listitem_T *li = tv_list_find(fname_list, count - 1);
+      if (li != NULL) {
+        const typval_T *tv = TV_LIST_ITEM_TV(li);
+        if (tv->v_type == VAR_STRING && tv->vval.v_string != NULL) {
+          ret_fname = xstrdup(tv->vval.v_string);
+        } else if (tv->v_type == VAR_DICT && tv->vval.v_dict != NULL) {
+          ret_fname = tv_dict_get_string(tv->vval.v_dict, "word", true);
+        }
       }
     }
   }
@@ -5287,56 +5639,32 @@ static char *findfunc_find_file(char *findarg, size_t findarg_len, int count)
 
   findarg[findarg_len] = cc;
 
+  TO_SLASH(ret_fname);
   return ret_fname;
-}
-
-/// Process the 'findfunc' option value.
-/// Returns NULL on success and an error message on failure.
-const char *did_set_findfunc(optset_T *args)
-{
-  buf_T *buf = (buf_T *)args->os_buf;
-  int retval;
-
-  if (args->os_flags & OPT_LOCAL) {
-    // buffer-local option set
-    retval = option_set_callback_func(buf->b_p_ffu, &buf->b_ffu_cb);
-  } else {
-    // global option set
-    retval = option_set_callback_func(p_ffu, &ffu_cb);
-    // when using :set, free the local callback
-    if (!(args->os_flags & OPT_GLOBAL)) {
-      callback_free(&buf->b_ffu_cb);
-    }
-  }
-
-  if (retval == FAIL) {
-    return e_invarg;
-  }
-
-  // If the option value starts with <SID> or s:, then replace that with
-  // the script identifier.
-  char **varp = (char **)args->os_varp;
-  char *name = get_scriptlocal_funcname(*varp);
-  if (name != NULL) {
-    free_string_option(*varp);
-    *varp = name;
-  }
-
-  return NULL;
 }
 
 void free_findfunc_option(void)
 {
-  callback_free(&ffu_cb);
+  callback_free(&p_ffu);
 }
 
 /// Mark the global 'findfunc' callback with "copyID" so that it is not
 /// garbage collected.
-bool set_ref_in_findfunc(int copyID)
+bool set_ref_in_findfunc(int64_t copyID)
 {
-  bool abort = false;
-  abort = set_ref_in_callback(&ffu_cb, copyID, NULL, NULL);
-  return abort;
+  return set_ref_in_callback(&p_ffu, copyID, NULL, NULL);
+}
+
+static void set_browse_edit_arg(exarg_T *eap)
+{
+  if ((cmdmod.cmod_flags & CMOD_BROWSE) && *eap->arg == NUL
+      && (eap->cmdidx == CMD_edit
+          || eap->cmdidx == CMD_split
+          || eap->cmdidx == CMD_vsplit
+          || eap->cmdidx == CMD_tabedit
+          || eap->cmdidx == CMD_tabnew)) {
+    eap->arg = ".";
+  }
 }
 
 /// :sview [+command] file       split window with new file, read-only
@@ -5352,6 +5680,7 @@ bool set_ref_in_findfunc(int copyID)
 /// :tabfind [+command] file     open new Tab page and find "file"
 void ex_splitview(exarg_T *eap)
 {
+  set_browse_edit_arg(eap);
   win_T *old_curwin = curwin;
   char *fname = NULL;
   const bool use_tab = eap->cmdidx == CMD_tabedit
@@ -5370,7 +5699,7 @@ void ex_splitview(exarg_T *eap)
   }
 
   if (eap->cmdidx == CMD_sfind || eap->cmdidx == CMD_tabfind) {
-    if (*get_findfunc() != NUL) {
+    if (get_findfunc()->type != kCallbackNone) {
       fname = findfunc_find_file(eap->arg, strlen(eap->arg),
                                  eap->addr_count > 0 ? eap->line2 : 1);
     } else {
@@ -5390,7 +5719,7 @@ void ex_splitview(exarg_T *eap)
   // Either open new tab page or split the window.
   if (use_tab) {
     if (win_new_tabpage(cmdmod.cmod_tab != 0 ? cmdmod.cmod_tab : eap->addr_count == 0
-                        ? 0 : (int)eap->line2 + 1, eap->arg) != FAIL) {
+                        ? 0 : (int)eap->line2 + 1, eap->arg, true, NULL)) {
       do_exedit(eap, old_curwin);
       apply_autocmds(EVENT_TABNEWENTERED, NULL, NULL, false, curbuf);
 
@@ -5490,6 +5819,7 @@ static void ex_tabs(exarg_T *eap)
 {
   int tabcount = 1;
 
+  msg_ext_set_kind("list_cmd");
   msg_start();
   msg_scroll = true;
 
@@ -5502,7 +5832,9 @@ static void ex_tabs(exarg_T *eap)
       break;
     }
 
-    msg_putchar('\n');
+    if (msg_col > 0) {
+      msg_putchar('\n');
+    }
     vim_snprintf(IObuff, IOSIZE, _("Tab page %d"), tabcount++);
     msg_outtrans(IObuff, HLF_T, false);
     os_breakcheck();
@@ -5510,7 +5842,7 @@ static void ex_tabs(exarg_T *eap)
     FOR_ALL_WINDOWS_IN_TAB(wp, tp) {
       if (got_int) {
         break;
-      } else if (!wp->w_config.focusable) {
+      } else if (!win_is_focusable(wp)) {
         continue;
       }
 
@@ -5527,6 +5859,161 @@ static void ex_tabs(exarg_T *eap)
       msg_outtrans(IObuff, 0, false);
       os_breakcheck();
     }
+  }
+}
+
+/// ":detach"
+///
+/// Detaches the current UI.
+///
+/// ":%detach" detaches all UIs _except_ the current UI.
+static void ex_detach(exarg_T *eap)
+{
+  if (!remote_ui_attached(current_ui)) {
+    emsg(_(e_noui));
+    return;
+  }
+
+  if (eap && eap->forceit) {
+    Channel *chan = find_channel(current_ui);
+    chan->detach = true;
+    channel_event(chan, EVENT_CHANINFO);
+    msg(_("Nvim will continue running if the UI disconnects"), 0);
+    return;
+  }
+
+  if (eap && eap->addr_count > 0) {
+    // ":%detach" detaches every UI except the current one.
+    if (eap->line1 != 1 || eap->line2 != curbuf->b_ml.ml_line_count) {
+      emsg(_(e_invrange));
+      return;
+    }
+
+    size_t n = ui_detach_others(current_ui);
+    if (n == 0) {
+      msg(_("No other UIs are attached"), 0);
+    } else {
+      smsg(0, _("Detached %d non-current UIs"), (int)n);
+    }
+    ILOG("%%detach current_ui=%" PRIu64 " detached=%zu", current_ui, n);
+  } else {
+    // come on pooky let's burn this mf down
+    //
+    // 1. Send "error_exit" UI-event (notification only).
+    // 2. Perform server-side UI detach.
+    // 3. Close server-side channel without self-exit.
+    Error err = ERROR_INIT;
+    ui_detach_channel(current_ui, &err);
+    if (ERROR_SET(&err)) {
+      emsg(err.msg);  // UI disappeared already?
+      api_clear_error(&err);
+      return;
+    }
+    ILOG("detach current_ui=%" PRIu64, current_ui);
+  }
+}
+
+/// ":connect"
+///
+/// Connects the current UI to a different server
+///
+/// ":connect" shows a menu of discovered servers.
+/// ":connect <addr>" detaches the UI and connects to <addr>, then may stop the current server.
+/// ":connect ssh://<uri>" bootstraps a remote Nvim over SSH, then connects.
+///
+/// Fails if the last UI is not detachable and ":qall" would fail (e.g. unsaved changes).
+static void ex_connect(exarg_T *eap)
+{
+  char *addr = eap->arg;
+  typval_T ssh_rettv = { .v_type = VAR_UNKNOWN };
+  char *full_addr = NULL;  // "foo.sock" => "/home/me/foo.sock"
+  bool is_tcp = socket_address_tcp_host_end(addr) != NULL;
+  bool is_ssh = STRNICMP(addr, "ssh://", 6) == 0;
+  const char *error = NULL;
+
+  // XXX: No "!" for no-args, SSH (tunnel owned by this server, stopping it would kill the session).
+  if (eap->forceit && (*addr == NUL || is_ssh)) {
+    emsg(_(e_nobang));
+    return;
+  }
+  if (!remote_ui_attached(current_ui)) {
+    emsg(_(e_noui));
+    return;
+  }
+  Channel *chan = find_channel(current_ui);
+  // Abort if the last UI is not detachable and a buffer has unsaved changes.
+  if (ui_active() == 1 && chan && !chan->detach && check_changed_any(false, false)) {
+    return;
+  }
+
+  // No address: let the user select from a menu of known servers.
+  if (*addr == NUL) {
+    typval_T no_args[] = { { .v_type = VAR_UNKNOWN } };
+    nlua_call_typval("vim._core.server", "select_connect", no_args, NULL);
+    return;
+  }
+
+  // SSH URI: bootstrap remote Nvim, get local forwarded socket.
+  if (is_ssh) {
+    typval_T argvars[] = { { .v_type = VAR_STRING, .vval.v_string = addr },
+                           { .v_type = VAR_NUMBER, .vval.v_number = (varnumber_T)current_ui },
+                           { .v_type = VAR_UNKNOWN } };
+    nlua_call_typval("vim.net._ssh", "connect", argvars, &ssh_rettv);
+    if (ssh_rettv.v_type != VAR_STRING || ssh_rettv.vval.v_string == NULL) {
+      tv_clear(&ssh_rettv);
+      return;  // Declined, interrupted (CTRL-C), or failed (E6101 shown).
+    }
+
+    addr = ssh_rettv.vval.v_string;
+  } else {
+    if (!is_tcp && !path_is_absolute(addr)) {
+      // Relative to the current directory (not the UI's), like other file args.
+      addr = full_addr = FullName_save(addr, true);
+    }
+    if (!socket_alive(&main_loop, is_tcp, addr, &error)) {
+      semsg(_("E6102: Cannot connect to %s: %s"), addr, error);
+      xfree(full_addr);
+      return;
+    }
+
+    // remote-ssh: UI reconnects through same tunnel, relinked to `addr` (vim.net._ssh.relink()).
+    chan = find_channel(current_ui);
+    if (!is_tcp && chan && chan->addr) {
+      typval_T argvars[] = { { .v_type = VAR_STRING, .vval.v_string = chan->addr },
+                             { .v_type = VAR_STRING, .vval.v_string = addr },
+                             { .v_type = VAR_UNKNOWN } };
+      typval_T relinked = { .v_type = VAR_UNKNOWN };
+      nlua_call_typval("vim.net._ssh", "relink", argvars, &relinked);
+      if (relinked.v_type != VAR_BOOL) {  // Error (already shown).
+        xfree(full_addr);
+        return;
+      }
+      if (relinked.vval.v_bool == kBoolVarTrue) {
+        addr = chan->addr;
+      }
+    }
+  }
+
+  chan = find_channel(current_ui);
+  bool stop_server = !is_ssh && ui_active() == 1 && chan && !chan->detach;
+
+  Error err = ERROR_INIT;
+  remote_ui_connect(current_ui, addr, &err);
+  tv_clear(&ssh_rettv);
+  xfree(full_addr);
+
+  if (ERROR_SET(&err)) {
+    emsg(err.msg);
+    api_clear_error(&err);
+    return;
+  }
+
+  ex_detach(NULL);
+  // `stop_server` was decided before connecting; socket_alive() and relink() ran the event loop
+  // meanwhile, so re-check unsaved changes before getout().
+  if (stop_server && !check_changed_any(false, false)) {
+    exiting = true;
+    getout(0);
   }
 }
 
@@ -5560,14 +6047,14 @@ static void ex_resize(exarg_T *eap)
     } else if (n == 0 && eap->arg[0] == NUL) {  // default is very wide
       n = Columns;
     }
-    win_setwidth_win(n, wp);
+    win_setwidth_win(n, wp, true);
   } else {
     if (*eap->arg == '-' || *eap->arg == '+') {
       n += wp->w_height;
     } else if (n == 0 && eap->arg[0] == NUL) {  // default is very high
       n = Rows - 1;
     }
-    win_setheight_win(n, wp);
+    win_setheight_win(n, wp, true);
   }
 }
 
@@ -5579,7 +6066,7 @@ static void ex_find(exarg_T *eap)
   }
 
   char *fname = NULL;
-  if (*get_findfunc() != NUL) {
+  if (get_findfunc()->type != kCallbackNone) {
     fname = findfunc_find_file(eap->arg, strlen(eap->arg),
                                eap->addr_count > 0 ? eap->line2 : 1);
   } else {
@@ -5613,6 +6100,7 @@ static void ex_find(exarg_T *eap)
 /// ":edit", ":badd", ":balt", ":visual".
 static void ex_edit(exarg_T *eap)
 {
+  set_browse_edit_arg(eap);
   char *ffname = eap->cmdidx == CMD_enew ? NULL : eap->arg;
 
   // Exclude commands which keep the window's current buffer
@@ -5620,6 +6108,12 @@ static void ex_edit(exarg_T *eap)
       && eap->cmdidx != CMD_balt
       // All other commands must obey 'winfixbuf' / ! rules
       && (is_other_file(0, ffname) && !check_can_set_curbuf_forceit(eap->forceit))) {
+    return;
+  }
+
+  // prevent use of :edit on prompt-buffers
+  if (bt_prompt(curbuf) && eap->cmdidx == CMD_edit && *eap->arg == NUL) {
+    emsg("cannot :edit a prompt buffer");
     return;
   }
 
@@ -5631,40 +6125,6 @@ static void ex_edit(exarg_T *eap)
 /// @param old_curwin  curwin before doing a split or NULL
 void do_exedit(exarg_T *eap, win_T *old_curwin)
 {
-  // ":vi" command ends Ex mode.
-  if (exmode_active && (eap->cmdidx == CMD_visual
-                        || eap->cmdidx == CMD_view)) {
-    exmode_active = false;
-    ex_pressedreturn = false;
-    if (*eap->arg == NUL) {
-      // Special case:  ":global/pat/visual\NLvi-commands"
-      if (global_busy) {
-        if (eap->nextcmd != NULL) {
-          stuffReadbuff(eap->nextcmd);
-          eap->nextcmd = NULL;
-        }
-
-        const int save_rd = RedrawingDisabled;
-        RedrawingDisabled = 0;
-        const int save_nwr = no_wait_return;
-        no_wait_return = 0;
-        need_wait_return = false;
-        const int save_ms = msg_scroll;
-        msg_scroll = 0;
-        redraw_all_later(UPD_NOT_VALID);
-        pending_exmode_active = true;
-
-        normal_enter(false, true);
-
-        pending_exmode_active = false;
-        RedrawingDisabled = save_rd;
-        no_wait_return = save_nwr;
-        msg_scroll = save_ms;
-      }
-      return;
-    }
-  }
-
   if ((eap->cmdidx == CMD_new
        || eap->cmdidx == CMD_tabnew
        || eap->cmdidx == CMD_tabedit
@@ -5746,8 +6206,6 @@ void do_exedit(exarg_T *eap, win_T *old_curwin)
       && (cmdmod.cmod_flags & CMOD_KEEPALT) == 0) {
     old_curwin->w_alt_fnum = curbuf->b_fnum;
   }
-
-  ex_no_reprint = true;
 }
 
 /// ":gui" and ":gvim" when there is no GUI.
@@ -5787,7 +6245,7 @@ static void ex_syncbind(exarg_T *eap)
     FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
       if (wp->w_p_scb && wp->w_buffer) {
         linenr_T y = plines_m_win_fill(wp, 1, wp->w_buffer->b_ml.ml_line_count)
-                     - get_scrolloff_value(curwin);
+                     - (int)get_scrolloff_value(curwin);
         vtopline = MIN(vtopline, y);
       }
     }
@@ -5827,8 +6285,6 @@ static void ex_syncbind(exarg_T *eap)
 
 static void ex_read(exarg_T *eap)
 {
-  int empty = (curbuf->b_ml.ml_flags & ML_EMPTY);
-
   if (eap->usefilter) {  // :r!cmd
     do_bang(1, eap, false, false, true);
     return;
@@ -5846,7 +6302,7 @@ static void ex_read(exarg_T *eap)
     i = readfile(curbuf->b_ffname, curbuf->b_fname,
                  eap->line2, 0, (linenr_T)MAXLNUM, eap, 0, false);
   } else {
-    if (vim_strchr(p_cpo, CPO_ALTREAD) != NULL) {
+    if (vim_strchr(p_cpo, kCpoAltread) != NULL) {
       setaltfname(eap->arg, eap->arg, 1);
     }
     i = readfile(eap->arg, NULL,
@@ -5857,31 +6313,13 @@ static void ex_read(exarg_T *eap)
       semsg(_(e_notopen), eap->arg);
     }
   } else {
-    if (empty && exmode_active) {
-      // Delete the empty line that remains.  Historically ex does
-      // this but vi doesn't.
-      linenr_T lnum;
-      if (eap->line2 == 0) {
-        lnum = curbuf->b_ml.ml_line_count;
-      } else {
-        lnum = 1;
-      }
-      if (*ml_get(lnum) == NUL && u_savedel(lnum, 1) == OK) {
-        ml_delete(lnum, false);
-        if (curwin->w_cursor.lnum > 1
-            && curwin->w_cursor.lnum >= lnum) {
-          curwin->w_cursor.lnum--;
-        }
-        deleted_lines_mark(lnum, 1);
-      }
-    }
     redraw_curbuf_later(UPD_VALID);
   }
 }
 
 static char *prev_dir = NULL;
 
-#if defined(EXITFREE)
+#ifdef EXITFREE
 void free_cd_dir(void)
 {
   XFREE_CLEAR(prev_dir);
@@ -5890,28 +6328,35 @@ void free_cd_dir(void)
 
 #endif
 
-/// Get the previous directory for the given chdir scope.
-static char *get_prevdir(CdScope scope)
+/// Gets the previous-directory slot for the given chdir scope.
+static char **get_prevdir(CdScope scope)
 {
   switch (scope) {
   case kCdScopeTabpage:
-    return curtab->tp_prevdir;
-    break;
+    return &curtab->tp_prevdir;
+  case kCdScopeBuffer:
+    return &curbuf->b_prevdir;
   case kCdScopeWindow:
-    return curwin->w_prevdir;
-    break;
+    return &curwin->w_prevdir;
   default:
-    return prev_dir;
+    return &prev_dir;
   }
 }
 
 /// Deal with the side effects of changing the current directory.
 ///
-/// @param scope  Scope of the function call (global, tab or window).
+/// @param scope  Scope of the function call (global, tab, window or buffer).
 static void post_chdir(CdScope scope, bool trigger_dirchanged)
 {
-  // Always overwrite the window-local CWD.
-  XFREE_CLEAR(curwin->w_localdir);
+  // Only :bcd overwrites the buffer-local CWD.
+  if (scope == kCdScopeBuffer) {
+    XFREE_CLEAR(curbuf->b_localdir);
+  }
+
+  // Overwrite the window-local CWD for :cd, :tcd, :lcd.
+  if (scope >= kCdScopeWindow) {
+    XFREE_CLEAR(curwin->w_localdir);
+  }
 
   // Overwrite the tab-local CWD for :cd, :tcd.
   if (scope >= kCdScopeTabpage) {
@@ -5919,7 +6364,7 @@ static void post_chdir(CdScope scope, bool trigger_dirchanged)
   }
 
   if (scope < kCdScopeGlobal) {
-    char *pdir = get_prevdir(scope);
+    char *pdir = *get_prevdir(scope);
     // If still in global directory, set CWD as the global directory.
     if (globaldir == NULL && pdir != NULL) {
       globaldir = xstrdup(pdir);
@@ -5933,10 +6378,17 @@ static void post_chdir(CdScope scope, bool trigger_dirchanged)
   switch (scope) {
   case kCdScopeGlobal:
     // We are now in the global directory, no need to remember its name.
+    // Unless a buffer-local CWD is active, then it is in effect and must be remembered.
     XFREE_CLEAR(globaldir);
+    if (curbuf->b_localdir != NULL) {
+      globaldir = xstrdup(cwd);
+    }
     break;
   case kCdScopeTabpage:
     curtab->tp_localdir = xstrdup(cwd);
+    break;
+  case kCdScopeBuffer:
+    curbuf->b_localdir = xstrdup(cwd);
     break;
   case kCdScopeWindow:
     curwin->w_localdir = xstrdup(cwd);
@@ -5946,18 +6398,20 @@ static void post_chdir(CdScope scope, bool trigger_dirchanged)
   }
 
   last_chdir_reason = NULL;
-  shorten_fnames(true);
+  shorten_fnames(vim_strchr(p_cpo, kCpoNosymlinks) == NULL);
 
   if (trigger_dirchanged) {
     do_autocmd_dirchanged(cwd, scope, kCdCauseManual, false);
   }
 }
 
-/// Change directory function used by :cd/:tcd/:lcd Ex commands and the chdir() function.
-/// @param new_dir  The directory to change to.
-/// @param scope    Scope of the function call (global, tab or window).
-/// @return true if the directory is successfully changed.
-bool changedir_func(char *new_dir, CdScope scope)
+/// Performs explicit (user) chdir (:cd/:tcd/:lcd/:bcd/chdir()/nvim_set_current_dir()).  Unlike
+/// do_autochdir() and update_cwd(), this sets the `scope` dir and reports kCdCauseManual.
+///
+/// @param new_dir  Directory to change to.
+/// @param scope    Set the directory on this scope.
+/// @return true if the directory was successfully changed.
+bool do_chdir(char *new_dir, CdScope scope)
 {
   if (new_dir == NULL || allbuf_locked()) {
     return false;
@@ -5966,7 +6420,7 @@ bool changedir_func(char *new_dir, CdScope scope)
   char *pdir = NULL;
   // ":cd -": Change to previous directory
   if (strcmp(new_dir, "-") == 0) {
-    pdir = get_prevdir(scope);
+    pdir = *get_prevdir(scope);
     if (pdir == NULL) {
       emsg(_("E186: No previous directory"));
       return false;
@@ -5982,62 +6436,78 @@ bool changedir_func(char *new_dir, CdScope scope)
 
   // For UNIX ":cd" means: go to home directory.
   // On other systems too if 'cdhome' is set.
-#if defined(UNIX)
-  if (*new_dir == NUL) {
-#else
   if (*new_dir == NUL && p_cdh) {
-#endif
     // Use NameBuff for home directory name.
     expand_env("$HOME", NameBuff, MAXPATHL);
     new_dir = NameBuff;
   }
 
-  bool dir_differs = pdir == NULL || pathcmp(pdir, new_dir, -1) != 0;
+  new_dir = TO_SLASH_SAVE(new_dir);
+
+  // Buffer-local CWD is never "cleared" by :lcd/:tcd/:cd, so it stays in effect.
+  const bool bcd_active = scope != kCdScopeBuffer && curbuf->b_localdir != NULL;
+
+  bool dir_differs = pdir == NULL || !path_equal(pdir, new_dir, kPathCmpLiteral);
   if (dir_differs) {
-    do_autocmd_dirchanged(new_dir, scope, kCdCauseManual, true);
+    if (!bcd_active) {
+      do_autocmd_dirchanged(new_dir, scope, kCdCauseManual, true);
+    }
+    // Enter `new_dir` even if it will not apply (because of buf-local dir):
+    // post_chdir() reads back its resolved name.
     if (vim_chdir(new_dir) != 0) {
       emsg(_(e_failed));
+      xfree(new_dir);
       xfree(pdir);
       return false;
     }
   }
+  xfree(new_dir);
 
-  char **pp;
-  switch (scope) {
-  case kCdScopeTabpage:
-    pp = &curtab->tp_prevdir;
-    break;
-  case kCdScopeWindow:
-    pp = &curwin->w_prevdir;
-    break;
-  default:
-    pp = &prev_dir;
-  }
+  char **pp = get_prevdir(scope);
   xfree(*pp);
   *pp = pdir;
 
-  post_chdir(scope, dir_differs);
+  post_chdir(scope, dir_differs && !bcd_active);
+  if (bcd_active) {
+    os_chdir(curbuf->b_localdir);
+    shorten_fnames(true);
+  }
+  ctx_did_chdir();
 
   return true;
 }
 
-/// ":cd", ":tcd", ":lcd", ":chdir", "tchdir" and ":lchdir".
+/// ":lcd!", ":tcd!", ":bcd!": Clears the scope-local directory. No-op if scope has no local dir.
+static void chdir_clear(CdScope scope)
+{
+  char **localdir = &curtab->tp_localdir;
+  if (scope == kCdScopeBuffer) {
+    localdir = &curbuf->b_localdir;
+  } else if (scope == kCdScopeWindow) {
+    localdir = &curwin->w_localdir;
+  }
+  if (*localdir == NULL) {
+    return;
+  }
+  XFREE_CLEAR(*localdir);
+  update_cwd(kCdCauseManual);
+  ctx_did_chdir();
+}
+
+/// ":cd", ":tcd", ":lcd", ":bcd", ":chdir", ":tchdir", ":lchdir", and ":bchdir".
 void ex_cd(exarg_T *eap)
 {
   char *new_dir = eap->arg;
-#if !defined(UNIX)
-  // for non-UNIX ":cd" means: print current directory unless 'cdhome' is set
-  if (*new_dir == NUL && !p_cdh) {
-    ex_pwd(NULL);
-    return;
-  }
-#endif
 
   CdScope scope = kCdScopeGlobal;
   switch (eap->cmdidx) {
   case CMD_tcd:
   case CMD_tchdir:
     scope = kCdScopeTabpage;
+    break;
+  case CMD_bcd:
+  case CMD_bchdir:
+    scope = kCdScopeBuffer;
     break;
   case CMD_lcd:
   case CMD_lchdir:
@@ -6046,7 +6516,23 @@ void ex_cd(exarg_T *eap)
   default:
     break;
   }
-  if (changedir_func(new_dir, scope)) {
+
+  // ":lcd!", ":tcd!", ":bcd!": unset that scope.
+  if (eap->forceit && *new_dir == NUL && scope != kCdScopeGlobal) {
+    chdir_clear(scope);
+    if (KeyTyped || p_verbose >= 5) {
+      ex_pwd(eap);
+    }
+    return;
+  }
+
+  // for non-UNIX ":cd" means: print current directory unless 'cdhome' is set
+  if (*new_dir == NUL && !p_cdh) {
+    ex_pwd(NULL);
+    return;
+  }
+
+  if (do_chdir(new_dir, scope)) {
     // Echo the new current directory if the command was typed.
     if (KeyTyped || p_verbose >= 5) {
       ex_pwd(eap);
@@ -6065,6 +6551,8 @@ static void ex_pwd(exarg_T *eap)
       char *context = "global";
       if (last_chdir_reason != NULL) {
         context = last_chdir_reason;
+      } else if (curbuf->b_localdir != NULL) {
+        context = "buffer";
       } else if (curwin->w_localdir != NULL) {
         context = "window";
       } else if (curtab->tp_localdir != NULL) {
@@ -6116,18 +6604,19 @@ static void ex_sleep(exarg_T *eap)
 /// @param hide_cursor  hide the cursor if true
 void do_sleep(int64_t msec, bool hide_cursor)
 {
+  if (main_loop.recursive || !nlua_is_deferred_safe()) {
+    // Can't re-enter uv_run() (e.g. from `%{F()}` in api-fast nvim_eval_statusline()).
+    // Can't process deferred events in a fast callback (e.g. vim.ui_attach() "msg_show").
+    os_sleep((uint64_t)MAX(msec, 0));
+    return;
+  }
+
   if (hide_cursor) {
     ui_busy_start();
   }
 
   ui_flush();  // flush before waiting
   LOOP_PROCESS_EVENTS_UNTIL(&main_loop, main_loop.events, msec, got_int);
-
-  // If CTRL-C was typed to interrupt the sleep, drop the CTRL-C from the
-  // input buffer, otherwise a following call to input() fails.
-  if (got_int) {
-    vpeekc();
-  }
 
   if (hide_cursor) {
     ui_busy_stop();
@@ -6203,7 +6692,7 @@ static void ex_operators(exarg_T *eap)
     beginline(BL_SOL | BL_FIX);
   }
 
-  if (VIsual_active) {
+  if (Visual.active) {
     end_visual_mode();
   }
 
@@ -6246,6 +6735,20 @@ static void ex_put(exarg_T *eap)
          PUT_LINE|PUT_CURSLINE);
 }
 
+/// ":iput".
+static void ex_iput(exarg_T *eap)
+{
+  // ":0iput" works like ":1iput!".
+  if (eap->line2 == 0) {
+    eap->line2 = 1;
+    eap->forceit = true;
+  }
+  curwin->w_cursor.lnum = eap->line2;
+  check_cursor_col(curwin);
+  do_put(eap->regname, NULL, eap->forceit ? BACKWARD : FORWARD, 1L,
+         PUT_LINE|PUT_CURSLINE|PUT_FIXINDENT);
+}
+
 /// Handle ":copy" and ":move".
 static void ex_copymove(exarg_T *eap)
 {
@@ -6283,31 +6786,8 @@ void ex_may_print(exarg_T *eap)
 {
   if (eap->flags != 0) {
     print_line(curwin->w_cursor.lnum, (eap->flags & EXFLAG_NR),
-               (eap->flags & EXFLAG_LIST));
-    ex_no_reprint = true;
+               (eap->flags & EXFLAG_LIST), true);
   }
-}
-
-/// ":smagic" and ":snomagic".
-static void ex_submagic(exarg_T *eap)
-{
-  const optmagic_T saved = magic_overruled;
-
-  magic_overruled = eap->cmdidx == CMD_smagic ? OPTION_MAGIC_ON : OPTION_MAGIC_OFF;
-  ex_substitute(eap);
-  magic_overruled = saved;
-}
-
-/// ":smagic" and ":snomagic" preview callback.
-static int ex_submagic_preview(exarg_T *eap, int cmdpreview_ns, handle_T cmdpreview_bufnr)
-{
-  const optmagic_T saved = magic_overruled;
-
-  magic_overruled = eap->cmdidx == CMD_smagic ? OPTION_MAGIC_ON : OPTION_MAGIC_OFF;
-  int retv = ex_substitute_preview(eap, cmdpreview_ns, cmdpreview_bufnr);
-  magic_overruled = saved;
-
-  return retv;
 }
 
 /// ":join".
@@ -6344,7 +6824,7 @@ static void ex_at(exarg_T *eap)
   }
 
   // Put the register in the typeahead buffer with the "silent" flag.
-  if (do_execreg(c, true, vim_strchr(p_cpo, CPO_EXECBUF) != NULL, true) == FAIL) {
+  if (do_execreg(c, true, vim_strchr(p_cpo, kCpoExecbuf) != NULL, true) == FAIL) {
     beep_flush();
     return;
   }
@@ -6562,22 +7042,24 @@ static void ex_redraw(exarg_T *eap)
   if (eap->forceit) {
     redraw_all_later(UPD_NOT_VALID);
     redraw_cmdline = true;
-  } else if (VIsual_active) {
+  } else if (Visual.active) {
     redraw_curbuf_later(UPD_INVERTED);
   }
-  update_screen();
+  const bool redrawn = update_screen() == OK;
   if (need_maketitle) {
     maketitle();
   }
   RedrawingDisabled = r;
   p_lz = p;
 
-  // Reset msg_didout, so that a message that's there is overwritten.
-  msg_didout = false;
-  msg_col = 0;
+  if (redrawn) {  // Else postponed (e.g. at the hit-enter prompt): keep the messages.
+    // Reset msg_didout, so that a message that's there is overwritten.
+    msg_didout = false;
+    msg_col = 0;
 
-  // No need to wait after an intentional redraw.
-  need_wait_return = false;
+    // No need to wait after an intentional redraw.
+    need_wait_return = false;
+  }
 
   ui_flush();
 }
@@ -6602,7 +7084,7 @@ static void ex_redrawstatus(exarg_T *eap)
   if (State & MODE_CMDLINE) {
     redraw_statuslines();
   } else {
-    if (VIsual_active) {
+    if (Visual.active) {
       redraw_curbuf_later(UPD_INVERTED);
     }
     update_screen();
@@ -6718,10 +7200,8 @@ void update_topline_cursor(void)
   update_curswant();
 }
 
-/// Save the current State and go to Normal mode.
-///
-/// @return  true if the typeahead could be saved.
-bool save_current_state(save_state_T *sst)
+/// Save the current State (editor-mode) and go to Normal mode.
+void save_current_state(save_state_T *sst)
   FUNC_ATTR_NONNULL_ALL
 {
   sst->save_msg_scroll = msg_scroll;
@@ -6740,7 +7220,6 @@ bool save_current_state(save_state_T *sst)
   // from an event handler and makes sure we don't hang when the argument
   // ends with half a command.
   save_typeahead(&sst->tabuf);
-  return sst->tabuf.typebuf_valid;
 }
 
 void restore_current_state(save_state_T *sst)
@@ -6771,6 +7250,8 @@ void restore_current_state(save_state_T *sst)
   ui_cursor_shape();  // may show different cursor shape
 }
 
+/// True while evaluating an `<expr>` mapping.
+/// Buffer changes are not allowed, except for internal-only dummy buffers.
 bool expr_map_locked(void)
 {
   return expr_map_lock > 0 && !(curbuf->b_flags & BF_DUMMY);
@@ -6829,21 +7310,20 @@ static void ex_normal(exarg_T *eap)
 
   ex_normal_busy++;
   save_state_T save_state;
-  if (save_current_state(&save_state)) {
-    // Repeat the :normal command for each line in the range.  When no
-    // range given, execute it just once, without positioning the cursor
-    // first.
-    do {
-      if (eap->addr_count != 0) {
-        curwin->w_cursor.lnum = eap->line1++;
-        curwin->w_cursor.col = 0;
-        check_cursor_moved(curwin);
-      }
+  save_current_state(&save_state);
+  // Repeat the :normal command for each line in the range.  When no
+  // range given, execute it just once, without positioning the cursor
+  // first.
+  do {
+    if (eap->addr_count != 0) {
+      curwin->w_cursor.lnum = eap->line1++;
+      curwin->w_cursor.col = 0;
+      check_cursor_moved(curwin);
+    }
 
-      exec_normal_cmd((arg != NULL ? arg : eap->arg),
-                      eap->forceit ? REMAP_NONE : REMAP_YES, false);
-    } while (eap->addr_count > 0 && eap->line1 <= eap->line2 && !got_int);
-  }
+    exec_normal_cmd((arg != NULL ? arg : eap->arg),
+                    eap->forceit ? REMAP_NONE : REMAP_YES, false);
+  } while (eap->addr_count > 0 && eap->line1 <= eap->line2 && !got_int);
 
   // Might not return to the main loop when in an event handler.
   update_topline_cursor();
@@ -6860,6 +7340,10 @@ static void ex_normal(exarg_T *eap)
 /// ":startinsert", ":startreplace" and ":startgreplace"
 static void ex_startinsert(exarg_T *eap)
 {
+  if (!curbuf->b_p_ma && !curbuf->terminal) {
+    emsg(_(e_modifiable));
+    return;
+  }
   if (eap->forceit) {
     // cursor line can be zero on startup
     if (!curwin->w_cursor.lnum) {
@@ -6889,7 +7373,7 @@ static void ex_startinsert(exarg_T *eap)
     curwin->w_curswant = 0;  // avoid MAXCOL
   }
 
-  if (VIsual_active) {
+  if (Visual.active) {
     showmode();
   }
 }
@@ -6898,7 +7382,7 @@ static void ex_startinsert(exarg_T *eap)
 static void ex_stopinsert(exarg_T *eap)
 {
   restart_edit = 0;
-  stop_insert_mode = true;
+  Ins.stop_insert_mode = true;
   clearmode();
 }
 
@@ -6908,21 +7392,26 @@ void exec_normal_cmd(char *cmd, int remap, bool silent)
 {
   // Stuff the argument into the typeahead buffer.
   ins_typebuf(cmd, remap, 0, true, silent);
-  exec_normal(false);
+  exec_normal(false, false);
 }
 
 /// Execute normal_cmd() until there is no typeahead left.
 ///
 /// @param was_typed whether or not something was typed
-void exec_normal(bool was_typed)
+/// @param use_vpeekc  true to use vpeekc() to check for available chars
+void exec_normal(bool was_typed, bool use_vpeekc)
 {
   oparg_T oa;
+  int c;
 
+  // When calling vpeekc() from feedkeys() it will return Ctrl_C when there
+  // is nothing to get, so also check for Ctrl_C.
   clear_oparg(&oa);
   finish_op = false;
   while ((!stuff_empty()
           || ((was_typed || !typebuf_typed())
-              && typebuf.tb_len > 0))
+              && typebuf.tb_len > 0)
+          || (use_vpeekc && (c = vpeekc()) != NUL && c != Ctrl_C))
          && !got_int) {
     update_topline_cursor();
     normal_cmd(&oa, true);      // execute a Normal mode cmd
@@ -6933,7 +7422,7 @@ static void ex_checkpath(exarg_T *eap)
 {
   find_pattern_in_path(NULL, 0, 0, false, false, CHECK_PATH, 1,
                        eap->forceit ? ACTION_SHOW_ALL : ACTION_SHOW,
-                       1, (linenr_T)MAXLNUM, eap->forceit);
+                       1, (linenr_T)MAXLNUM, eap->forceit, false);
 }
 
 /// ":psearch"
@@ -6976,7 +7465,7 @@ static void ex_findpat(exarg_T *eap)
   if (*eap->arg == '/') {   // Match regexp, not just whole words
     whole = false;
     eap->arg++;
-    char *p = skip_regexp(eap->arg, '/', magic_isset());
+    char *p = skip_regexp(eap->arg, '/', p_magic);
     if (*p) {
       *p++ = NUL;
       p = skipwhite(p);
@@ -6991,8 +7480,8 @@ static void ex_findpat(exarg_T *eap)
   }
   if (!eap->skip) {
     find_pattern_in_path(eap->arg, 0, strlen(eap->arg), whole, !eap->forceit,
-                         *eap->cmd == 'd' ? FIND_DEFINE : FIND_ANY,
-                         n, action, eap->line1, eap->line2, eap->forceit);
+                         *eap->cmd == 'd' ? FIND_DEFINE : FIND_ANY, n, action,
+                         eap->line1, eap->line2, eap->forceit, false);
   }
 }
 
@@ -7031,7 +7520,7 @@ static void prepare_preview_window(void)
 {
   // Open the preview window or popup and make it the current window.
   g_do_tagpreview = (int)p_pvh;
-  prepare_tagpreview(true);
+  prepare_tagpreview(true, *p_pvp != NUL);
 }
 
 static void back_to_current_window(win_T *curwin_save)
@@ -7099,8 +7588,7 @@ static void ex_tag_cmd(exarg_T *eap, const char *name)
     cmd = DT_LTAG;
   }
 
-  do_tag(eap->arg, cmd, eap->addr_count > 0 ? (int)eap->line2 : 1,
-         eap->forceit, true);
+  do_tag(eap, eap->arg, cmd, eap->addr_count > 0 ? (int)eap->line2 : 1, eap->forceit, true);
 }
 
 enum {
@@ -7191,13 +7679,15 @@ ssize_t find_cmdline_var(const char *src, size_t *usedlen)
 char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnump,
                 const char **errormsg, int *escaped, bool empty_is_error)
 {
-  char *result;
+  char *result = "";
   char *resultbuf = NULL;
   size_t resultlen;
   int valid = VALID_HEAD | VALID_PATH;  // Assume valid result.
   bool tilde_file = false;
   bool skip_mod = false;
   char strbuf[30];
+  // we want 'shellslash' for path expansions like "%", "#", "<afile>", etc.
+  bool use_shellslash = false;
 
   *errormsg = NULL;
   if (escaped != NULL) {
@@ -7228,7 +7718,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
                                         ? (FIND_IDENT | FIND_STRING)
                                         : (spec_idx == SPEC_CEXPR
                                            ? (FIND_IDENT | FIND_STRING | FIND_EVAL)
-                                           : FIND_STRING));
+                                           : FIND_STRING), NULL);
     if (resultlen == 0) {
       *errormsg = "";
       return NULL;
@@ -7250,6 +7740,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
         result = curbuf->b_fname;
         tilde_file = strcmp(result, "~") == 0;
       }
+      use_shellslash = true;
       break;
 
     case SPEC_HASH:             // '#' or "#99": alternate file
@@ -7263,6 +7754,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
         skip_mod = true;
         break;
       }
+      use_shellslash = true;
       char *s = src + 1;
       if (*s == '<') {                  // "#<99" uses v:oldfiles.
         s++;
@@ -7317,6 +7809,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
       break;
 
     case SPEC_AFILE:  // file name for autocommand
+      use_shellslash = !autocmd_fname_full;
       if (autocmd_fname != NULL && !autocmd_fname_full) {
         // Still need to turn the fname into a full path.  It was
         // postponed to avoid a delay when <afile> is not used.
@@ -7352,6 +7845,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
       break;
 
     case SPEC_SFILE:            // file name for ":so" command
+      use_shellslash = true;
       result = estack_sfile(ESTACK_SFILE);
       if (result == NULL) {
         *errormsg = _(e_no_source_file_name_to_substitute_for_sfile);
@@ -7360,6 +7854,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
       resultbuf = result;  // remember allocated string
       break;
     case SPEC_STACK:            // call stack
+      use_shellslash = true;
       result = estack_sfile(ESTACK_STACK);
       if (result == NULL) {
         *errormsg = _(e_no_call_stack_to_substitute_for_stack);
@@ -7368,6 +7863,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
       resultbuf = result;  // remember allocated string
       break;
     case SPEC_SCRIPT:           // script file name
+      use_shellslash = true;
       result = estack_sfile(ESTACK_SCRIPT);
       if (result == NULL) {
         *errormsg = _(e_no_script_file_name_to_substitute_for_script);
@@ -7400,15 +7896,13 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
         *errormsg = _(e_usingsid);
         return NULL;
       }
-      snprintf(strbuf, sizeof(strbuf), "<SNR>%" PRIdSCID "_",
-               current_sctx.sc_sid);
+      snprintf(strbuf, sizeof(strbuf), "<SNR>%" PRIdSCID "_", current_sctx.sc_sid);
       result = strbuf;
       break;
 
     default:
       // should not happen
       *errormsg = "";
-      result = "";    // avoid gcc warning
       break;
     }
 
@@ -7424,7 +7918,7 @@ char *eval_vars(char *src, const char *srcstart, size_t *usedlen, linenr_T *lnum
       }
     } else if (!skip_mod) {
       valid |= modify_fname(src, tilde_file, usedlen, &result,
-                            &resultbuf, &resultlen);
+                            &resultbuf, &resultlen, use_shellslash);
       if (result == NULL) {
         *errormsg = "";
         return NULL;
@@ -7504,16 +7998,6 @@ static void ex_shada(exarg_T *eap)
     shada_write_file(eap->arg, eap->forceit);
   }
   p_shada = save_shada;
-}
-
-/// Make a dialog message in "buff[DIALOG_MSG_SIZE]".
-/// "format" must contain "%s".
-void dialog_msg(char *buff, char *format, char *fname)
-{
-  if (fname == NULL) {
-    fname = _("Untitled");
-  }
-  vim_snprintf(buff, DIALOG_MSG_SIZE, format, fname);
 }
 
 static TriState filetype_detect = kNone;
@@ -7632,7 +8116,7 @@ static void ex_setfiletype(exarg_T *eap)
     arg += 9;
   }
 
-  set_option_value_give_err(kOptFiletype, CSTR_AS_OPTVAL(arg), OPT_LOCAL);
+  set_option_value_give_err(kOptFiletype, CSTR_AS_OBJ(arg), OPT_LOCAL);
   if (arg != eap->arg) {
     curbuf->b_did_filetype = false;
   }
@@ -7649,8 +8133,8 @@ static void ex_digraphs(exarg_T *eap)
 
 void set_no_hlsearch(bool flag)
 {
-  no_hlsearch = flag;
-  set_vim_var_nr(VV_HLSEARCH, !no_hlsearch && p_hls);
+  Search.no_hlsearch = flag;
+  set_vim_var_nr(VV_HLSEARCH, !Search.no_hlsearch && p_hls);
 }
 
 /// ":nohlsearch"
@@ -7700,42 +8184,19 @@ bool is_loclist_cmd(int cmdidx)
   return cmdnames[cmdidx].cmd_name[0] == 'l';
 }
 
-bool get_pressedreturn(void)
-  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
-{
-  return ex_pressedreturn;
-}
-
-void set_pressedreturn(bool val)
-{
-  ex_pressedreturn = val;
-}
-
 /// ":checkhealth [plugins]"
 static void ex_checkhealth(exarg_T *eap)
 {
-  Error err = ERROR_INIT;
-  MAXSIZE_TEMP_ARRAY(args, 2);
-
-  char mods[1024];
-  size_t mods_len = 0;
-  mods[0] = NUL;
-
-  if (cmdmod.cmod_tab > 0 || cmdmod.cmod_split != 0) {
-    bool multi_mods = false;
-    mods_len = add_win_cmd_modifiers(mods, &cmdmod, &multi_mods);
-    assert(mods_len < sizeof(mods));
-  }
-  ADD_C(args, STRING_OBJ(((String){ .data = mods, .size = mods_len })));
-  ADD_C(args, CSTR_AS_OBJ(eap->arg));
-
-  NLUA_EXEC_STATIC("vim.health._check(...)", args, kRetNilBool, NULL, &err);
-  if (!ERROR_SET(&err)) {
+  // Suppress the Lua error (E5108) so the VIMRUNTIME diagnostic is the primary error.
+  emsg_off++;
+  bool ok = nlua_call_excmd("vim.health", "_check", eap, &cmdmod, NULL);
+  emsg_off--;
+  if (ok) {
     return;
   }
 
-  const char *vimruntime_env = os_getenv("VIMRUNTIME");
-  if (vimruntime_env == NULL) {
+  char *vimruntime_env = os_getenv_noalloc("VIMRUNTIME");
+  if (!vimruntime_env) {
     emsg(_("E5009: $VIMRUNTIME is empty or unset"));
   } else {
     bool rtp_ok = NULL != strstr(p_rtp, vimruntime_env);
@@ -7745,62 +8206,64 @@ static void ex_checkhealth(exarg_T *eap)
       emsg(_("E5009: Invalid 'runtimepath'"));
     }
   }
-  semsg_multiline(err.msg);
-  api_clear_error(&err);
 }
 
 static void ex_terminal(exarg_T *eap)
 {
-  char ex_cmd[1024];
-  size_t len = 0;
+  const int scroll_save = msg_scroll;
+  msg_scroll = false;
+  autowrite_all();
+  msg_scroll = scroll_save;
 
-  if (cmdmod.cmod_tab > 0 || cmdmod.cmod_split != 0) {
-    bool multi_mods = false;
-    // ex_cmd must be a null-terminated string before passing to add_win_cmd_modifiers
-    ex_cmd[0] = NUL;
-    len = add_win_cmd_modifiers(ex_cmd, &cmdmod, &multi_mods);
-    assert(len < sizeof(ex_cmd));
-    int result = snprintf(ex_cmd + len, sizeof(ex_cmd) - len, " new");
-    assert(result > 0);
-    len += (size_t)result;
+  if (*eap->arg != NUL) {
+    nlua_call_excmd("vim._core.ex_cmd", "ex_terminal", eap, &cmdmod, NULL);
   } else {
-    int result = snprintf(ex_cmd, sizeof(ex_cmd), "enew%s", eap->forceit ? "!" : "");
-    assert(result > 0);
-    len += (size_t)result;
-  }
-
-  assert(len < sizeof(ex_cmd));
-
-  if (*eap->arg != NUL) {  // Run {cmd} in 'shell'.
-    char *name = vim_strsave_escaped(eap->arg, "\"\\");
-    snprintf(ex_cmd + len, sizeof(ex_cmd) - len,
-             " | call jobstart(\"%s\",{'term':v:true})", name);
-    xfree(name);
-  } else {  // No {cmd}: run the job with tokenized 'shell'.
+    // No cmd given, run 'shell'.
     if (*p_sh == NUL) {
       emsg(_(e_shellempty));
       return;
     }
-
+    // Tokenize 'shell' via shell_build_argv (handles quoting) and pass as arg2.
     char **argv = shell_build_argv(NULL, NULL);
-    char **p = argv;
-    char tempstring[512];
-    char shell_argv[512] = { 0 };
-
-    while (*p != NULL) {
-      char *escaped = vim_strsave_escaped(*p, "\"\\");
-      snprintf(tempstring, sizeof(tempstring), ",\"%s\"", escaped);
-      xfree(escaped);
-      xstrlcat(shell_argv, tempstring, sizeof(shell_argv));
-      p++;
+    typval_T shell_tv;
+    tv_list_alloc_ret(&shell_tv, 0);
+    for (char **p = argv; *p; p++) {
+      tv_list_append_allocated_string(shell_tv.vval.v_list, *p);
     }
-    shell_free_argv(argv);
-
-    snprintf(ex_cmd + len, sizeof(ex_cmd) - len,
-             " | call jobstart([%s], {'term':v:true})", shell_argv + 1);
+    xfree(argv);
+    nlua_call_excmd("vim._core.ex_cmd", "ex_terminal", eap, &cmdmod, &shell_tv);
+    tv_clear(&shell_tv);
   }
+}
 
-  do_cmdline_cmd(ex_cmd);
+/// ":log {name}"
+static void ex_log(exarg_T *eap)
+{
+  nlua_call_excmd("vim._core.ex_cmd", "ex_log", eap, &cmdmod, NULL);
+}
+
+/// ":lsp {subcmd} {clients}"
+static void ex_lsp(exarg_T *eap)
+{
+  nlua_call_excmd("vim._core.ex_cmd", "ex_lsp", eap, &cmdmod, NULL);
+}
+
+/// ":packdel {name}"
+static void ex_packdel(exarg_T *eap)
+{
+  nlua_call_excmd("vim._core.ex_cmd", "ex_packdel", eap, &cmdmod, NULL);
+}
+
+/// ":packupdate {name}"
+static void ex_packupdate(exarg_T *eap)
+{
+  nlua_call_excmd("vim._core.ex_cmd", "ex_packupdate", eap, &cmdmod, NULL);
+}
+
+/// ":uptime"
+static void ex_uptime(exarg_T *eap)
+{
+  nlua_call_excmd("vim._core.ex_cmd", "ex_uptime", eap, &cmdmod, NULL);
 }
 
 /// ":fclose"
@@ -8100,8 +8563,17 @@ void verify_command(char *cmd)
       "                                       `nW", a);
 }
 
-/// Get argt of command with id
-uint32_t get_cmd_argt(cmdidx_T cmdidx)
+/// Check if a command is a :map/:abbrev command.
+bool is_map_cmd(cmdidx_T cmdidx)
 {
-  return cmdnames[(int)cmdidx].cmd_argt;
+  if (IS_USER_CMDIDX(cmdidx)) {
+    return false;
+  }
+
+  ex_func_T func = cmdnames[cmdidx].cmd_func;
+  return func == ex_map           // :map, :nmap, :noremap, etc.
+         || func == ex_unmap         // :unmap, :nunmap, etc.
+         || func == ex_mapclear      // :mapclear, :nmapclear, etc.
+         || func == ex_abbreviate    // :abbreviate, :iabbrev, etc.
+         || func == ex_abclear;      // :abclear, :iabclear, etc.
 }

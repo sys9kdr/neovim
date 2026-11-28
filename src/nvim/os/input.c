@@ -11,16 +11,21 @@
 #include "nvim/autocmd.h"
 #include "nvim/autocmd_defs.h"
 #include "nvim/buffer_defs.h"
+#include "nvim/eval.h"
+#include "nvim/eval/typval_defs.h"
+#include "nvim/eval/vars.h"
+#include "nvim/eval_defs.h"
 #include "nvim/event/loop.h"
 #include "nvim/event/multiqueue.h"
-#include "nvim/event/rstream.h"
-#include "nvim/getchar.h"
-#include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
+#include "nvim/input.h"
+#include "nvim/insexpand.h"
 #include "nvim/keycodes.h"
 #include "nvim/log.h"
+#include "nvim/lua/executor.h"
 #include "nvim/macros_defs.h"
 #include "nvim/main.h"
+#include "nvim/mouse.h"
 #include "nvim/msgpack_rpc/channel.h"
 #include "nvim/option_vars.h"
 #include "nvim/os/input.h"
@@ -33,41 +38,25 @@
 
 #define READ_BUFFER_SIZE 0xfff
 #define INPUT_BUFFER_SIZE ((READ_BUFFER_SIZE * 4) + MAX_KEY_CODE_LEN)
+#define BREAKCHECK_NS (20 * 1000000)  // 20ms.
 
-static RStream read_stream = { .s.closed = true };  // Input before UI starts.
 static char input_buffer[INPUT_BUFFER_SIZE];
 static char *input_read_pos = input_buffer;
 static char *input_write_pos = input_buffer;
 
-static bool input_eof = false;
-static bool blocking = false;
-static int cursorhold_time = 0;  ///< time waiting for CursorHold event
+/// What inbuf_poll() is doing.
+typedef enum {
+  kPollNone,
+  kPollInput,     ///< Polling input; the caller processes `main_loop.events`.
+  kPollBlocking,  ///< Waiting for input; nobody processes `main_loop.events`.
+} PollState;
+
+static PollState polling = kPollNone;
+static uint64_t cursorhold_time = 0;  ///< Time (ns) spent waiting for CursorHold event.
 static int cursorhold_tb_change_cnt = 0;  ///< tb_change_cnt when waiting started
+static unsigned breakcheck_count = 0;
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "os/input.c.generated.h"
-#endif
-
-void input_start(void)
-{
-  if (!read_stream.s.closed) {
-    return;
-  }
-
-  used_stdin = true;
-  rstream_init_fd(&main_loop, &read_stream, STDIN_FILENO);
-  rstream_start(&read_stream, input_read_cb, NULL);
-}
-
-void input_stop(void)
-{
-  if (read_stream.s.closed) {
-    return;
-  }
-
-  rstream_stop(&read_stream);
-  rstream_may_close(&read_stream);
-}
+#include "os/input.c.generated.h"
 
 static void cursorhold_event(void **argv)
 {
@@ -79,7 +68,7 @@ static void cursorhold_event(void **argv)
 static void create_cursorhold_event(bool events_enabled)
 {
   // If events are enabled and the queue has any items, this function should not
-  // have been called (`inbuf_poll` would return `kTrue`).
+  // have been called (`inbuf_poll` would return true).
   // TODO(tarruda): Cursorhold should be implemented as a timer set during the
   // `state_check` callback for the states where it can be triggered.
   assert(!events_enabled || multiqueue_empty(main_loop.events));
@@ -109,6 +98,7 @@ static void reset_cursorhold_wait(int tb_change_cnt)
 /// @return Bytes read into buf, or 0 if no input was read
 int input_get(uint8_t *buf, int maxlen, int ms, int tb_change_cnt, MultiQueue *events)
 {
+  assert((maxlen > 0 && buf != NULL) || maxlen == 0);
   // This check is needed so that feeding typeahead from RPC can prevent CursorHold.
   if (tb_change_cnt != cursorhold_tb_change_cnt) {
     reset_cursorhold_wait(tb_change_cnt);
@@ -118,7 +108,6 @@ int input_get(uint8_t *buf, int maxlen, int ms, int tb_change_cnt, MultiQueue *e
   do { \
     if (maxlen && input_available()) { \
       reset_cursorhold_wait(tb_change_cnt); \
-      assert(maxlen >= 0); \
       size_t to_read = MIN((size_t)maxlen, input_available()); \
       memcpy(buf, input_read_pos, to_read); \
       input_read_pos += to_read; \
@@ -130,37 +119,66 @@ int input_get(uint8_t *buf, int maxlen, int ms, int tb_change_cnt, MultiQueue *e
 
   TRY_READ();
 
-  // No risk of a UI flood, so disable CTRL-C "interrupt" behavior if it's mapped.
-  if ((mapped_ctrl_c | curbuf->b_mapped_ctrl_c) & get_real_state()) {
-    ctrl_c_interrupts = false;
-  }
-
-  TriState result;  ///< inbuf_poll result.
   if (ms >= 0) {
-    if ((result = inbuf_poll(ms, events)) == kFalse) {
+    if (!inbuf_poll(ms, events)) {
       return 0;
     }
   } else {
     uint64_t wait_start = os_hrtime();
-    cursorhold_time = MIN(cursorhold_time, (int)p_ut);
-    if ((result = inbuf_poll((int)p_ut - cursorhold_time, events)) == kFalse) {
-      if (read_stream.s.closed && silent_mode) {
-        // Drained eventloop & initial input; exit silent/batch-mode (-es/-Es).
-        read_error_exit();
+    cursorhold_time = MIN(cursorhold_time, (uint64_t)p_ut * 1000000);
+    // When an autocomplete is pending, wake at the sooner of
+    // 'autocompletedelay' and 'updatetime' so the delay does not postpone
+    // CursorHold.  Once CursorHold has fired, only the delay is left.
+    // Gate the injection like trigger_cursorhold() so the deferred key
+    // cannot fire while outside Insert mode, but do still fire the key
+    // when recording a register (gotchars_add_byte() will ignore it).
+    bool delay_pending = ins_compl_autocomplete_pending() && p_acl > 0
+                         && typebuf.tb_len == 0
+                         && !ins_compl_active()
+                         && (get_real_state() & MODE_INSERT) != 0;
+    // Measure the delay from when it was armed (the keystroke), so a
+    // CursorHold returning in between does not push the popup back.
+    int64_t wait_time = p_ut - (int64_t)(cursorhold_time / 1000000);
+    if (delay_pending) {
+      int64_t delay_left = p_acl - ins_compl_autocomplete_elapsed();
+      wait_time = MIN(MAX(delay_left, 0), wait_time);
+    }
+    if (!inbuf_poll((int)wait_time, events)) {
+      if (got_int) {
+        return 0;
+      }
+      if (silent_mode) {
+        // Ran out of input: exit silent/batch-mode (-es/-Es).
+        getout(0);
+      }
+      // The 'autocompletedelay' expired: trigger the popup.  When
+      // 'updatetime' is shorter, fall through to CursorHold instead.
+      if (delay_pending && ins_compl_autocomplete_elapsed() >= p_acl
+          && (buf == NULL || maxlen >= 3) && !typebuf_changed(tb_change_cnt)) {
+        if (buf == NULL) {
+          uint8_t ibuf[3];
+          ibuf[0] = K_SPECIAL;
+          ibuf[1] = KS_EXTRA;
+          ibuf[2] = KE_COMPLETE_DELAY;
+          input_enqueue_raw((char *)ibuf, 3);
+          return 0;
+        }
+        buf[0] = K_SPECIAL;
+        buf[1] = KS_EXTRA;
+        buf[2] = KE_COMPLETE_DELAY;
+        return 3;
       }
       reset_cursorhold_wait(tb_change_cnt);
       if (trigger_cursorhold() && !typebuf_changed(tb_change_cnt)) {
         create_cursorhold_event(events == main_loop.events);
       } else {
         before_blocking();
-        result = inbuf_poll(-1, events);
+        inbuf_poll(-1, events);
       }
     } else {
-      cursorhold_time += (int)((os_hrtime() - wait_start) / 1000000);
+      cursorhold_time += os_hrtime() - wait_start;
     }
   }
-
-  ctrl_c_interrupts = true;
 
   // If input was put directly in typeahead buffer bail out here.
   if (typebuf_changed(tb_change_cnt)) {
@@ -174,10 +192,6 @@ int input_get(uint8_t *buf, int maxlen, int ms, int tb_change_cnt, MultiQueue *e
     return push_event_key(buf, maxlen);
   }
 
-  if (result == kNone) {
-    read_error_exit();
-  }
-
   return 0;
 
 #undef TRY_READ
@@ -186,10 +200,13 @@ int input_get(uint8_t *buf, int maxlen, int ms, int tb_change_cnt, MultiQueue *e
 // Check if a character is available for reading
 bool os_char_avail(void)
 {
-  return inbuf_poll(0, NULL) == kTrue;
+  return inbuf_poll(0, NULL);
 }
 
-/// Poll for fast events. `got_int` will be set to `true` if CTRL-C was typed.
+/// Polls for fast events, and checks for CTRL-C (`got_int`). No-op during |api-fast|.
+///
+/// Yields to api-fast requests and luv callbacks! Skip it when code is not prepared to "resume"
+/// mid-operation (e.g. RE_NOBREAK). |dev-api-fast|
 ///
 /// This invokes a full libuv loop iteration which can be quite costly.
 /// Prefer `line_breakcheck()` if called in a busy inner loop.
@@ -200,44 +217,28 @@ bool os_char_avail(void)
 /// available)
 void os_breakcheck(void)
 {
-  if (got_int) {
+  if (got_int || !nlua_is_deferred_safe() || !main_loop.events || main_loop.closing) {
     return;
   }
 
   loop_poll_events(&main_loop, 0);
 }
 
-#define BREAKCHECK_SKIP 1000
-static int breakcheck_count = 0;
-
-/// Check for CTRL-C pressed, but only once in a while.
-///
-/// Should be used instead of os_breakcheck() for functions that check for
-/// each line in the file.  Calling os_breakcheck() each time takes too much
-/// time, because it will use system calls to check for input.
+/// Calls os_breakcheck() if main loop has not polled for 20ms.
+/// For loops that check per-line or per-command: CTRL-C is caught after ~20ms or 1 iteration.
 void line_breakcheck(void)
 {
-  if (++breakcheck_count >= BREAKCHECK_SKIP) {
-    breakcheck_count = 0;
+  if (os_hrtime() - main_loop.poll_time >= BREAKCHECK_NS) {
     os_breakcheck();
   }
 }
 
-/// Like line_breakcheck() but check 10 times less often.
+/// Like line_breakcheck(), but reads the clock less frequently.
+/// For tight loops where a call does under ~1µs of work (and doesn't run user code).
 void fast_breakcheck(void)
 {
-  if (++breakcheck_count >= BREAKCHECK_SKIP * 10) {
-    breakcheck_count = 0;
-    os_breakcheck();
-  }
-}
-
-/// Like line_breakcheck() but check 100 times less often.
-void veryfast_breakcheck(void)
-{
-  if (++breakcheck_count >= BREAKCHECK_SKIP * 100) {
-    breakcheck_count = 0;
-    os_breakcheck();
+  if ((++breakcheck_count & 1023) == 0) {  // Read the clock every 1024 calls.
+    line_breakcheck();
   }
 }
 
@@ -274,8 +275,25 @@ void input_enqueue_raw(const char *data, size_t size)
   input_write_pos += to_write;
 }
 
-size_t input_enqueue(String keys)
+size_t input_enqueue(uint64_t chan_id, String keys)
 {
+  current_ui = chan_id;
+
+  // If the buffer has been fully drained, rewind the read/write cursors to the
+  // start to reclaim tail space. Otherwise a drained-but-not-rewound buffer left
+  // pinned within <19 bytes of the top (input_get() advances input_read_pos but
+  // never rewinds it) would fail the `input_space() >= 19` gate below forever,
+  // silently dropping all further input and freezing the editor.
+  if (input_read_pos == input_write_pos) {
+    input_read_pos = input_buffer;
+    input_write_pos = input_buffer;
+  }
+  const size_t old_available = input_available();
+
+  if (keys.size > 0) {
+    set_vim_var_nr(VV_USERACTIVE, (varnumber_T)os_realtime());
+  }
+
   const char *ptr = keys.data;
   const char *end = ptr + keys.size;
 
@@ -324,7 +342,7 @@ size_t input_enqueue(String keys)
   }
 
   size_t rv = (size_t)(ptr - keys.data);
-  process_ctrl_c();
+  process_ctrl_c(old_available);
   return rv;
 }
 
@@ -342,14 +360,15 @@ static uint8_t check_multiclick(int code, int grid, int row, int col, bool *skip
   }
 
   bool no_move = orig_mouse_grid == grid && orig_mouse_col == col && orig_mouse_row == row;
+  bool is_click, is_drag;
+  (void)get_mouse_button(code, &is_click, &is_drag);
 
-  if (code == KE_MOUSEMOVE) {
-    if (no_move) {
-      *skip_event = true;
-      return 0;
-    }
-  } else if (code == KE_LEFTMOUSE || code == KE_RIGHTMOUSE || code == KE_MIDDLEMOUSE
-             || code == KE_X1MOUSE || code == KE_X2MOUSE) {
+  if (is_drag && no_move) {
+    *skip_event = true;
+    return 0;
+  }
+
+  if (is_click) {
     // For click events the number of clicks is updated.
     uint64_t mouse_time = os_hrtime();    // time of current mouse click (ns)
     // Compute the time elapsed since the previous mouse click.
@@ -366,8 +385,11 @@ static uint8_t check_multiclick(int code, int grid, int row, int col, bool *skip
     }
     orig_mouse_code = code;
     orig_mouse_time = mouse_time;
+  } else if (!no_move) {
+    // For drag and release events the number of clicks is kept.
+    // However, if the mouse has moved, the next click should reset the click count.
+    orig_mouse_code = code;
   }
-  // For drag and release events the number of clicks is kept.
 
   orig_mouse_grid = grid;
   orig_mouse_col = col;
@@ -403,6 +425,7 @@ static unsigned handle_mouse_event(const char **ptr, uint8_t *buf, unsigned bufs
 
   if (type != KS_EXTRA
       || !((mouse_code >= KE_LEFTMOUSE && mouse_code <= KE_RIGHTRELEASE)
+           || (mouse_code >= KE_X1MOUSE && mouse_code <= KE_X2RELEASE)
            || (mouse_code >= KE_MOUSEDOWN && mouse_code <= KE_MOUSERIGHT)
            || mouse_code == KE_MOUSEMOVE)) {
     return bufsize;
@@ -484,81 +507,88 @@ void input_enqueue_mouse(int code, uint8_t modifier, int grid, int row, int col)
 /// @return true if the main loop is blocked and waiting for input.
 bool input_blocking(void)
 {
-  return blocking;
+  return polling == kPollBlocking;
+}
+
+/// Whether Nvim is waiting for user input.
+bool input_waiting(void)
+{
+  return state_waiting && polling != kPollNone;
 }
 
 /// Checks for (but does not read) available input, and consumes `main_loop.events` while waiting.
+/// Stops waiting on interrupt (`got_int`).
 ///
 /// @param ms Timeout in milliseconds. -1 for indefinite wait, 0 for no wait.
 /// @param events (optional) Queue to check for pending events.
-/// @return TriState:
-///   - kTrue: Input/events available
-///   - kFalse: No input/events
-///   - kNone: EOF reached on the input stream
-static TriState inbuf_poll(int ms, MultiQueue *events)
+/// @return true if input or events are available.
+static bool inbuf_poll(int ms, MultiQueue *events)
 {
   if (os_input_ready(events)) {
-    return kTrue;
+    return true;
   }
 
-  if (do_profiling == PROF_YES && ms) {
+  if (ms == 0) {
+    PollState prev = polling;  // Save/restore, in case of nested wait.
+    polling = kPollInput;
+    LOOP_PROCESS_EVENTS(&main_loop, NULL, 0);
+    polling = prev;
+    return os_input_ready(events);
+  }
+
+  if (do_profiling == PROF_YES) {
     prof_input_start();
   }
 
-  if ((ms == -1 || ms > 0) && events != main_loop.events && !input_eof) {
+  polling = events == main_loop.events ? kPollInput : kPollBlocking;
+  if (polling == kPollBlocking) {
     // The pending input provoked a blocking wait. Do special events now. #6247
-    blocking = true;
     multiqueue_process_events(ch_before_blocking_events);
   }
   DLOG("blocking... events=%s", !!events ? "true" : "false");
-  LOOP_PROCESS_EVENTS_UNTIL(&main_loop, NULL, ms, os_input_ready(events) || input_eof);
-  blocking = false;
+  LOOP_PROCESS_EVENTS_UNTIL(&main_loop, NULL, ms,
+                            os_input_ready(events) || got_int || input_unanswerable());
+  polling = kPollNone;
 
-  if (do_profiling == PROF_YES && ms) {
+  if (do_profiling == PROF_YES) {
     prof_input_end();
   }
 
-  if (os_input_ready(events)) {
-    return kTrue;
+  if (!got_int && input_unanswerable() && !os_input_ready(events)) {
+    // Nvim is exiting: instead of waiting forever, dismiss the prompt and interrupt the code that
+    // prompted. Skips remaining exit autocmds.
+    static bool did_log = false;  // Log once (the interrupt may be caught...).
+    if (!did_log) {
+      did_log = true;
+      char mode[MODE_MAX_LENGTH];
+      get_mode(mode);
+      WLOG("Interrupted prompt (mode=%s): user input is unlikely", mode);
+    }
+    got_int = true;
   }
-  return input_eof ? kNone : kFalse;
+
+  return os_input_ready(events);
 }
 
-static size_t input_read_cb(RStream *stream, const char *buf, size_t c, void *data, bool at_eof)
+/// Converts the last CTRL-C in the input enqueued after `start` into an interrupt: consumes it and
+/// all input before it (typeahead), and sets `got_int`. Unless input_waiting(): then it's a key.
+static void process_ctrl_c(size_t start)
 {
-  if (at_eof) {
-    input_eof = true;
-  }
-
-  assert(input_space() >= c);
-  input_enqueue_raw(buf, c);
-  return c;
-}
-
-static void process_ctrl_c(void)
-{
-  if (!ctrl_c_interrupts) {
+  if (input_waiting()) {
     return;
   }
 
-  size_t available = input_available();
-  ssize_t i;
-  for (i = (ssize_t)available - 1; i >= 0; i--) {  // Reverse-search input for Ctrl_C.
+  for (size_t i = input_available(); i-- > start;) {  // Reverse-search input for CTRL-C.
     uint8_t c = (uint8_t)input_read_pos[i];
     if (c == Ctrl_C
         || (c == 'C' && i >= 3
             && (uint8_t)input_read_pos[i - 3] == K_SPECIAL
             && (uint8_t)input_read_pos[i - 2] == KS_MODIFIER
             && (uint8_t)input_read_pos[i - 1] == MOD_MASK_CTRL)) {
-      input_read_pos[i] = Ctrl_C;
+      input_read_pos += i + 1;
       got_int = true;
-      break;
+      return;
     }
-  }
-
-  if (got_int && i > 0) {
-    // Remove all unprocessed input (typeahead) before the CTRL-C.
-    input_read_pos += i;
   }
 }
 
@@ -584,16 +614,6 @@ bool os_input_ready(MultiQueue *events)
   return (typebuf_was_filled             // API call filled typeahead
           || input_available()           // Input buffer filled
           || pending_events(events));    // Events must be processed
-}
-
-// Exit because of an input read error.
-static void read_error_exit(void)
-  FUNC_ATTR_NORETURN
-{
-  if (silent_mode) {  // Normal way to exit for "nvim -es".
-    getout(0);
-  }
-  preserve_exit(_("Nvim: Error reading input, exiting...\n"));
 }
 
 static bool pending_events(MultiQueue *events)

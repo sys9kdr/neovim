@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local eq = t.eq
 local command = n.command
@@ -15,12 +16,14 @@ before_each(clear)
 describe('treesitter language API', function()
   -- error tests not requiring a parser library
   it('handles missing language', function()
-    eq(
-      '.../treesitter.lua:0: Parser could not be created for buffer 1 and language "borklang"',
-      pcall_err(exec_lua, "parser = vim.treesitter.get_parser(0, 'borklang')")
+    local parser, error = exec_lua(function()
+      return vim.treesitter.get_parser(0, 'borklang')
+    end)
+    eq(NIL, parser)
+    matches(
+      '^Parser could not be created for buffer 1 and language "borklang": .+: No parser for language "borklang"$',
+      error
     )
-
-    eq(NIL, exec_lua("return vim.treesitter.get_parser(0, 'borklang', { error = false })"))
 
     -- actual message depends on platform
     matches(
@@ -63,7 +66,15 @@ describe('treesitter language API', function()
       return { keys, lang.fields, lang.symbols }
     end))
 
-    eq({ fields = true, symbols = true, _abi_version = true, _wasm = false }, keys)
+    eq({
+      abi_version = true,
+      fields = true,
+      metadata = true,
+      symbols = true,
+      state_count = true,
+      supertypes = true,
+      _wasm = false,
+    }, keys)
 
     local fset = {}
     for _, f in pairs(fields) do
@@ -99,11 +110,14 @@ describe('treesitter language API', function()
       eq('c', exec_lua('return vim.treesitter.get_parser(0):lang()'))
       command('set filetype=borklang')
       -- Should throw an error when filetype changes to borklang
-      eq(
-        '.../treesitter.lua:0: Parser could not be created for buffer 1 and language "borklang"',
-        pcall_err(exec_lua, "new_parser = vim.treesitter.get_parser(0, 'borklang')")
+      local parser, error = exec_lua(function()
+        return vim.treesitter.get_parser(0, 'borklang')
+      end)
+      eq(NIL, parser)
+      matches(
+        '^Parser could not be created for buffer 1 and language "borklang": .+: No parser for language "borklang"$',
+        error
       )
-      eq(NIL, exec_lua("return vim.treesitter.get_parser(0, 'borklang', { error = false })"))
     end
   )
 
@@ -117,6 +131,7 @@ describe('treesitter language API', function()
       '<node translation_unit>',
       exec_lua(function()
         local langtree = vim.treesitter.get_parser(0, 'c')
+        langtree:parse()
         local tree = langtree:tree_for_range({ 1, 3, 1, 3 })
         return tostring(tree:root())
       end)
@@ -133,6 +148,7 @@ describe('treesitter language API', function()
       '<node translation_unit>',
       exec_lua(function()
         local langtree = vim.treesitter.get_parser(0, 'c')
+        langtree:parse()
         local tree = langtree:tree_for_range({ 10, 10, 10, 10 })
         return tostring(tree:root())
       end)
@@ -149,6 +165,7 @@ describe('treesitter language API', function()
       '<node primitive_type>',
       exec_lua(function()
         local langtree = vim.treesitter.get_parser(0, 'c')
+        langtree:parse()
         local node = langtree:named_node_for_range({ 1, 3, 1, 3 })
         return tostring(node)
       end)
@@ -160,6 +177,7 @@ describe('treesitter language API', function()
 
     exec_lua(function()
       _G.langtree = vim.treesitter.get_parser(0, 'lua')
+      _G.langtree:parse()
       _G.node = _G.langtree:node_for_range({ 0, 3, 0, 3 })
     end)
 

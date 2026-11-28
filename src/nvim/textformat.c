@@ -10,14 +10,16 @@
 #include "nvim/charset.h"
 #include "nvim/cursor.h"
 #include "nvim/drawscreen.h"
-#include "nvim/edit.h"
 #include "nvim/eval.h"
+#include "nvim/eval/typval.h"
 #include "nvim/eval/typval_defs.h"
+#include "nvim/eval/vars.h"
 #include "nvim/ex_cmds_defs.h"
-#include "nvim/getchar.h"
 #include "nvim/globals.h"
 #include "nvim/indent.h"
 #include "nvim/indent_c.h"
+#include "nvim/input.h"
+#include "nvim/insert.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mark.h"
 #include "nvim/mbyte.h"
@@ -41,9 +43,7 @@
 #include "nvim/vim_defs.h"
 #include "nvim/window.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "textformat.c.generated.h"
-#endif
+#include "textformat.c.generated.h"
 
 static bool did_add_space = false;  ///< auto_format() added an extra space
                                     ///< under the cursor
@@ -73,10 +73,10 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
   int cc;
   char save_char = NUL;
   bool haveto_redraw = false;
-  const bool fo_ins_blank = has_format_option(FO_INS_BLANK);
-  const bool fo_multibyte = has_format_option(FO_MBYTE_BREAK);
-  const bool fo_rigor_tw = has_format_option(FO_RIGOROUS_TW);
-  const bool fo_white_par = has_format_option(FO_WHITE_PAR);
+  const bool fo_ins_blank = has_format_option(kFoInsBlank);
+  const bool fo_multibyte = has_format_option(kFoMbyteBreak);
+  const bool fo_rigor_tw = has_format_option(kFoRigorousTw);
+  const bool fo_white_par = has_format_option(kFoWhitePar);
   bool first_line = true;
   colnr_T leader_len;
   bool no_leader = false;
@@ -115,7 +115,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
     if (no_leader) {
       do_comments = false;
     } else if (!(flags & INSCHAR_FORMAT)
-               && has_format_option(FO_WRAP_COMS)) {
+               && has_format_option(kFoWrapComs)) {
       do_comments = true;
     }
 
@@ -146,7 +146,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
     }
     if (!(flags & INSCHAR_FORMAT)
         && leader_len == 0
-        && !has_format_option(FO_WRAP)) {
+        && !has_format_option(kFoWrap)) {
       break;
     }
     if ((startcol = curwin->w_cursor.col) == 0) {
@@ -163,10 +163,10 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
 
     // Find position to break at.
     // Stop at first entered white when 'formatoptions' has 'v'
-    while ((!fo_ins_blank && !has_format_option(FO_INS_VI))
+    while ((!fo_ins_blank && !has_format_option(kFoInsVi))
            || (flags & INSCHAR_FORMAT)
-           || curwin->w_cursor.lnum != Insstart.lnum
-           || curwin->w_cursor.col >= Insstart.col) {
+           || curwin->w_cursor.lnum != Ins.start.lnum
+           || curwin->w_cursor.col >= Ins.start.col) {
       if (curwin->w_cursor.col == startcol && c != NUL) {
         cc = c;
       } else {
@@ -194,7 +194,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
 
         // Don't break after a period when 'formatoptions' has 'p' and
         // there are less than two spaces.
-        if (has_format_option(FO_PERIOD_ABBR) && cc == '.' && wcc < 2) {
+        if (has_format_option(kFoPeriodAbbr) && cc == '.' && wcc < 2) {
           continue;
         }
 
@@ -203,7 +203,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
           break;
         }
 
-        if (has_format_option(FO_ONE_LETTER)) {
+        if (has_format_option(kFoOneLetter)) {
           // do not break after one-letter words
           if (curwin->w_cursor.col == 0) {
             break;              // one-letter word at begin
@@ -355,7 +355,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
     if (State & VREPLACE_FLAG) {
       // In MODE_VREPLACE state, we will backspace over the text to be
       // wrapped, so save a copy now to put on the next line.
-      saved_text = xstrdup(get_cursor_pos_ptr());
+      saved_text = xstrnsave(get_cursor_pos_ptr(), (size_t)get_cursor_pos_len());
       curwin->w_cursor.col = orig_col;
       saved_text[startcol] = NUL;
 
@@ -397,7 +397,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
         // flag will be set and open_line() will handle it (as seen
         // above).  The code here (and in get_number_indent()) will
         // recognize comments if needed...
-        if (second_indent < 0 && has_format_option(FO_Q_NUMBER)) {
+        if (second_indent < 0 && has_format_option(kFoQNumber)) {
           second_indent = get_number_indent(curwin->w_cursor.lnum - 1);
         }
         if (second_indent >= 0) {
@@ -413,7 +413,7 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
             // add the additional whitespace needed after the
             // comment leader for the numbered list.
             for (int i = 0; i < padding; i++) {
-              ins_str(" ");
+              ins_str(S_LEN(" "));
             }
           } else {
             set_indent(second_indent, SIN_CHANGED);
@@ -439,10 +439,10 @@ void internal_format(int textwidth, int second_indent, int flags, bool format_on
     haveto_redraw = true;
     set_can_cindent(true);
     // moved the cursor, don't autoindent or cindent now
-    did_ai = false;
-    did_si = false;
-    can_si = false;
-    can_si_back = false;
+    Ins.did_ai = false;
+    Ins.did_si = false;
+    Ins.can_si = false;
+    Ins.can_si_back = false;
     line_breakcheck();
   }
 
@@ -547,7 +547,7 @@ static bool same_leader(linenr_T lnum, int leader1_len, char *leader1_flags, int
 
   // Get current line and next line, compare the leaders.
   // The first line has to be saved, only one line can be locked at a time.
-  char *line1 = xstrdup(ml_get(lnum));
+  char *line1 = xstrnsave(ml_get(lnum), (size_t)ml_get_len(lnum));
   for (idx1 = 0; ascii_iswhite(line1[idx1]); idx1++) {}
   char *line2 = ml_get(lnum + 1);
   for (idx2 = 0; idx2 < leader2_len; idx2++) {
@@ -584,7 +584,7 @@ static bool paragraph_start(linenr_T lnum)
   if (*p == NUL) {
     return true;                // after empty line
   }
-  const bool do_comments = has_format_option(FO_Q_COMS);  // format comments
+  const bool do_comments = has_format_option(kFoQComs);  // format comments
   if (fmt_check_par(lnum - 1, &leader_len, &leader_flags, do_comments)) {
     return true;  // after non-paragraph line
   }
@@ -593,10 +593,10 @@ static bool paragraph_start(linenr_T lnum)
     return true;  // "lnum" is not a paragraph line
   }
 
-  if (has_format_option(FO_WHITE_PAR) && !ends_in_white(lnum - 1)) {
+  if (has_format_option(kFoWhitePar) && !ends_in_white(lnum - 1)) {
     return true;                // missing trailing space in previous line.
   }
-  if (has_format_option(FO_Q_NUMBER) && (get_number_indent(lnum) > 0)) {
+  if (has_format_option(kFoQNumber) && (get_number_indent(lnum) > 0)) {
     return true;                // numbered item starts in "lnum".
   }
   if (!same_leader(lnum - 1, leader_len, leader_flags,
@@ -616,7 +616,7 @@ static bool paragraph_start(linenr_T lnum)
 /// @param prev_line   may start in previous line
 void auto_format(bool trailblank, bool prev_line)
 {
-  if (!has_format_option(FO_AUTO)) {
+  if (!has_format_option(kFoAuto)) {
     return;
   }
 
@@ -636,7 +636,7 @@ void auto_format(bool trailblank, bool prev_line)
     dec_cursor();
     int cc = gchar_cursor();
     if (!WHITECHAR(cc) && curwin->w_cursor.col > 0
-        && has_format_option(FO_ONE_LETTER)) {
+        && has_format_option(kFoOneLetter)) {
       dec_cursor();
     }
     cc = gchar_cursor();
@@ -647,9 +647,25 @@ void auto_format(bool trailblank, bool prev_line)
     curwin->w_cursor = pos;
   }
 
+  // Also skip formatting when the user just typed whitespace in the
+  // middle of the line.  Reformatting would join all paragraph lines and
+  // re-wrap, consuming the space at the line break point via
+  // OPENLINE_DELSPACES.  By deferring, the next non-whitespace character
+  // will be inserted adjacent to the space, keeping it protected from
+  // being consumed at a line break.  auto_format() will then reformat
+  // properly on the next keystroke.
+  if (*old != NUL && !trailblank && !wasatend && pos.col > 0
+      && (State & MODE_INSERT)) {
+    char *line = get_cursor_line_ptr();
+    if (WHITECHAR(line[pos.col - 1])) {
+      curwin->w_cursor = pos;
+      return;
+    }
+  }
+
   // With the 'c' flag in 'formatoptions' and 't' missing: only format
   // comments.
-  if (has_format_option(FO_WRAP_COMS) && !has_format_option(FO_WRAP)
+  if (has_format_option(kFoWrapComs) && !has_format_option(kFoWrap)
       && get_leader_len(old, NULL, false, true) == 0) {
     return;
   }
@@ -683,7 +699,7 @@ void auto_format(bool trailblank, bool prev_line)
   // previously wasn't, the line was broken.  Because of the rule above we
   // need to add a space when 'w' is in 'formatoptions' to keep a paragraph
   // formatted.
-  if (!wasatend && has_format_option(FO_WHITE_PAR)) {
+  if (!wasatend && has_format_option(kFoWhitePar)) {
     char *linep = get_cursor_line_ptr();
     colnr_T len = get_cursor_line_len();
     if (curwin->w_cursor.col == len) {
@@ -734,7 +750,7 @@ void check_auto_format(bool end_insert)
 
 /// Find out textwidth to be used for formatting:
 ///      if 'textwidth' option is set, use it
-///      else if 'wrapmargin' option is set, use curwin->w_width_inner-'wrapmargin'
+///      else if 'wrapmargin' option is set, use curwin->w_view_width-'wrapmargin'
 ///      if invalid value, use 0.
 ///      Set default to window width (maximum 79) for "gq" operator.
 ///
@@ -745,10 +761,7 @@ int comp_textwidth(bool ff)
   if (textwidth == 0 && curbuf->b_p_wm) {
     // The width is the window width minus 'wrapmargin' minus all the
     // things that add to the margin.
-    textwidth = curwin->w_width_inner - (int)curbuf->b_p_wm;
-    if (curbuf == cmdwin_buf) {
-      textwidth -= 1;
-    }
+    textwidth = curwin->w_view_width - (int)curbuf->b_p_wm;
     textwidth -= win_fdccol_count(curwin);
     textwidth -= curwin->w_scwidth;
 
@@ -758,7 +771,7 @@ int comp_textwidth(bool ff)
   }
   textwidth = MAX(textwidth, 0);
   if (ff && textwidth == 0) {
-    textwidth = MIN(curwin->w_width_inner - 1, 79);
+    textwidth = MIN(curwin->w_view_width - 1, 79);
   }
   return textwidth;
 }
@@ -863,21 +876,12 @@ int fex_format(linenr_T lnum, long count, int c)
   set_vim_var_nr(VV_COUNT, (varnumber_T)count);
   set_vim_var_char(c);
 
-  // Make a copy, the option could be changed while calling it.
-  char *fex = xstrdup(curbuf->b_p_fex);
-  current_sctx = curbuf->b_p_script_ctx[kBufOptFormatexpr].script_ctx;
+  current_sctx = curbuf->b_p_script_ctx[kBufOptFormatexpr];
 
-  // Evaluate the function.
-  if (use_sandbox) {
-    sandbox++;
-  }
-  int r = (int)eval_to_number(fex, true);
-  if (use_sandbox) {
-    sandbox--;
-  }
+  // 'formatexpr' may modify the buffer, so it runs without textlock.
+  int r = eval_expr_option_number(&curbuf->b_p_fex, use_sandbox);
 
   set_vim_var_string(VV_CHAR, NULL, -1);
-  xfree(fex);
   current_sctx = save_sctx;
 
   return r;
@@ -915,11 +919,11 @@ void format_lines(linenr_T line_count, bool avoid_fex)
   const int max_len = comp_textwidth(true) * 3;
 
   // check for 'q', '2', 'n' and 'w' in 'formatoptions'
-  const bool do_comments = has_format_option(FO_Q_COMS);  // format comments
+  const bool do_comments = has_format_option(kFoQComs);  // format comments
   int do_comments_list = 0;  // format comments with 'n' or '2'
-  const bool do_second_indent = has_format_option(FO_Q_SECOND);
-  const bool do_number_indent = has_format_option(FO_Q_NUMBER);
-  const bool do_trail_white = has_format_option(FO_WHITE_PAR);
+  const bool do_second_indent = has_format_option(kFoQSecond);
+  const bool do_number_indent = has_format_option(kFoQNumber);
+  const bool do_trail_white = has_format_option(kFoWhitePar);
 
   // Get info about the previous and current line.
   if (curwin->w_cursor.lnum > 1) {
@@ -1032,7 +1036,7 @@ void format_lines(linenr_T line_count, bool avoid_fex)
             indent = get_lisp_indent();
           } else {
             if (cindent_on()) {
-              indent = *curbuf->b_p_inde != NUL ? get_expr_indent() : get_c_indent();
+              indent = curbuf->b_p_inde.type != kCallbackNone ? get_expr_indent() : get_c_indent();
             } else {
               indent = get_indent();
             }
@@ -1089,7 +1093,7 @@ void format_lines(linenr_T line_count, bool avoid_fex)
         if (next_leader_len > 0) {
           del_bytes(next_leader_len, false, false);
           mark_col_adjust(curwin->w_cursor.lnum, 0, 0, -next_leader_len, 0);
-        } else if (second_indent > 0) {   // the "leader" for FO_Q_SECOND
+        } else if (second_indent > 0) {   // the "leader" for kFoQSecond
           int indent = (int)getwhitecols_curline();
 
           if (indent > 0) {

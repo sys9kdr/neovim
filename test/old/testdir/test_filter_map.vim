@@ -51,6 +51,22 @@ func Test_filter_map_dict_expr_string()
   call assert_equal({"foo": "f", "bar": "b", "baz": "b"}, dict01)
 endfunc
 
+func Test_filter_dict_many_items()
+  let dict = {}
+  let suffix = repeat('x', 64)
+  for index in range(2000)
+    let dict[printf('%04d-', index) .. suffix] = index
+  endfor
+
+  call filter(dict, 'v:val % 2')
+  call assert_equal(range(1, 1999, 2), sort(values(dict), 'n'))
+  call filter(dict, 0)
+  call assert_equal({}, dict)
+
+  let dict.after = 'filter'
+  call assert_equal(#{after: 'filter'}, dict)
+endfunc
+
 " list with funcref
 func Test_filter_map_list_expr_funcref()
   " filter()
@@ -180,11 +196,11 @@ endfunc
 func Test_map_and_modify()
   let l = ["abc"]
   " cannot change the list halfway a map()
-  call assert_fails('call map(l, "remove(l, 0)[0]")', 'E741:')
+  call assert_fails('call map(l, "remove(l, 0)[0]")', 'E742:')
 
   let d = #{a: 1, b: 2, c: 3}
-  call assert_fails('call map(d, "remove(d, v:key)[0]")', 'E741:')
-  call assert_fails('echo map(d, {k,v -> remove(d, k)})', 'E741:')
+  call assert_fails('call map(d, "remove(d, v:key)[0]")', 'E742:')
+  call assert_fails('echo map(d, {k,v -> remove(d, k)})', 'E742:')
 
   let b = 0z1234
   call assert_fails('call filter(b, "remove(b, 0)")', 'E741:')
@@ -193,10 +209,10 @@ endfunc
 func Test_filter_and_modify()
   let l = [0]
   " cannot change the list halfway thru filter()
-  call assert_fails('call filter(l, "remove(l, 0)")', 'E741:')
+  call assert_fails('call filter(l, "remove(l, 0)")', 'E742:')
 
   let d = #{a: 0, b: 0, c: 0}
-  call assert_fails('call filter(d, "remove(d, v:key)")', 'E741:')
+  call assert_fails('call filter(d, "remove(d, v:key)")', 'E742:')
 
   let b = 0z1234
   call assert_fails('call filter(b, "remove(b, 0)")', 'E741:')
@@ -205,13 +221,83 @@ endfunc
 func Test_foreach_and_modify()
   let l = [0]
   " cannot change the list halfway thru foreach()
-  call assert_fails('call foreach(l, "let a = remove(l, 0)")', 'E741:')
+  call assert_fails('call foreach(l, "let a = remove(l, 0)")', 'E742:')
 
   let d = #{a: 0, b: 0, c: 0}
-  call assert_fails('call foreach(d, "let a = remove(d, v:key)")', 'E741:')
+  call assert_fails('call foreach(d, "let a = remove(d, v:key)")', 'E742:')
 
   let b = 0z1234
   call assert_fails('call foreach(b, "let a = remove(b, 0)")', 'E741:')
+endfunc
+
+func s:UnlockAndRemove(idx, val)
+  if a:idx == 0
+    unlockvar g:Xlist
+    call remove(g:Xlist, 1)
+  endif
+  return a:val
+endfunc
+
+" Using :unlockvar in the expression must not allow changing the list while
+" map(), filter() or foreach() is going over it.
+func Test_map_filter_unlock_and_modify()
+  for fname in ['map', 'filter', 'foreach']
+    let g:Xlist = [10, 20, 30]
+    call assert_fails('call ' .. fname
+          \ .. '(g:Xlist, function("s:UnlockAndRemove"))', 'E742:', fname)
+    call assert_equal([10, 20, 30], g:Xlist, fname)
+    call assert_equal(0, islocked('g:Xlist'), fname)
+
+    " also when the list was locked before, filter() does not accept that
+    if fname != 'filter'
+      let g:Xlist = [10, 20, 30]
+      lockvar 1 g:Xlist
+      call assert_fails('call ' .. fname
+            \ .. '(g:Xlist, function("s:UnlockAndRemove"))', 'E742:', fname)
+      call assert_equal([10, 20, 30], g:Xlist, fname)
+      unlockvar g:Xlist
+    endif
+  endfor
+  unlet g:Xlist
+endfunc
+
+func s:DictUnlockAndRemove(key, val)
+  unlockvar g:Xdict
+  for k in keys(g:Xdict)
+    if k != a:key
+      call remove(g:Xdict, k)
+    endif
+  endfor
+  return a:val
+endfunc
+
+func s:DictUnlockAndAdd(key, val)
+  unlockvar g:Xdict
+  let g:Xdict['new_' .. a:key] = 0
+  return a:val
+endfunc
+
+" Using :unlockvar in the expression must not allow changing the dict while
+" map(), filter() or foreach() is going over it.
+func Test_map_filter_dict_unlock_and_modify()
+  for fname in ['map', 'filter', 'foreach']
+    for Cb in [function('s:DictUnlockAndRemove'), function('s:DictUnlockAndAdd')]
+      let g:Xdict = #{a: 1, b: 2, c: 3}
+      call assert_fails('call ' .. fname .. '(g:Xdict, Cb)', 'E742:', fname)
+      call assert_equal(#{a: 1, b: 2, c: 3}, g:Xdict, fname)
+      call assert_equal(0, islocked('g:Xdict'), fname)
+
+      " also when the dict was locked before, filter() does not accept that
+      if fname != 'filter'
+        let g:Xdict = #{a: 1, b: 2, c: 3}
+        lockvar 1 g:Xdict
+        call assert_fails('call ' .. fname .. '(g:Xdict, Cb)', 'E742:', fname)
+        call assert_equal(#{a: 1, b: 2, c: 3}, g:Xdict, fname)
+        unlockvar g:Xdict
+      endif
+    endfor
+  endfor
+  unlet g:Xdict
 endfunc
 
 func Test_mapnew_dict()
@@ -222,6 +308,16 @@ func Test_mapnew_dict()
 
   const dconst = #{one: 1, two: 2, three: 3}
   call assert_equal(#{one: 2, two: 3, three: 4}, mapnew(dconst, {_, v -> v + 1}))
+
+  " return value of mapnew() can be modified
+  let dout = mapnew(dconst, {k, v -> $'{k}={v}'})
+  let dout.one ..= '!'
+  call assert_equal(#{one: 'one=1!', two: 'two=2', three: 'three=3'}, dout)
+  unlet dout.three
+  call assert_equal(#{one: 'one=1!', two: 'two=2'}, dout)
+  " original Dict is still locked
+  call assert_fails('unlet dconst.three', 'E741:')
+  call assert_fails('let dconst.one += 1', 'E741:')
 endfunc
 
 func Test_mapnew_list()
@@ -232,6 +328,16 @@ func Test_mapnew_list()
 
   const lconst = [1, 2, 3]
   call assert_equal([2, 3, 4], mapnew(lconst, {_, v -> v + 1}))
+
+  " return value of mapnew() can be modified
+  let lout = mapnew(lconst, {k, v -> $'{k}={v}'})
+  let lout[0] ..= '!'
+  call assert_equal(['0=1!', '1=2', '2=3'], lout)
+  unlet lout[2]
+  call assert_equal(['0=1!', '1=2'], lout)
+  " original List is still locked
+  call assert_fails('unlet lconst[2]', 'E741:')
+  call assert_fails('let lconst[0] += 1', 'E741:')
 endfunc
 
 func Test_mapnew_blob()

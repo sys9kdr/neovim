@@ -2,7 +2,9 @@ local bit = require('bit')
 local t = require('test.unit.testutil')
 local t_eval = require('test.unit.eval.testutil')
 
-local itp = t.gen_itp(it)
+local describe, before_each, after_each, pending =
+  t.describe, t.before_each, t.after_each, t.pending
+local itp = t.gen_itp(t.it)
 
 local OK = t.OK
 local eq = t.eq
@@ -101,20 +103,19 @@ local function ga_alloc(itemsize, growsize)
 end
 
 local function check_emsg(f, msg)
-  local saved_last_msg_hist = lib.last_msg_hist
-  if saved_last_msg_hist == nil then
-    saved_last_msg_hist = nil
+  local saved_msg_hist_last = lib.msg_hist_last
+  if saved_msg_hist_last == nil then
+    saved_msg_hist_last = nil
   end
   local ret = { f() }
-  local last_msg = lib.last_msg_hist ~= nil and ffi.string(lib.last_msg_hist.msg) or nil
   if msg ~= nil then
-    eq(msg, last_msg)
-    neq(saved_last_msg_hist, lib.last_msg_hist)
+    eq(msg, ffi.string(lib.msg_hist_last.msg.items[0].text.data))
+    neq(saved_msg_hist_last, lib.msg_hist_last)
   else
-    if saved_last_msg_hist ~= lib.last_msg_hist then
-      eq(nil, last_msg)
+    if saved_msg_hist_last ~= lib.msg_hist_last then
+      eq(nil, lib.msg_hist_last)
     else
-      eq(saved_last_msg_hist, lib.last_msg_hist)
+      eq(saved_msg_hist_last, lib.msg_hist_last)
     end
   end
   return unpack(ret)
@@ -916,19 +917,28 @@ describe('typval.c', function()
       itp('returns different/same containers with(out) copyID', function()
         local l_inner_tv = lua2typvalt(empty_list)
         local l_tv = lua2typvalt({ l_inner_tv, l_inner_tv })
-        eq(3, l_inner_tv.vval.v_list.lv_refcount)
-        local l = l_tv.vval.v_list
+        eq(3, l_inner_tv.vval.v_list.lv_refcount) -- Ref'd by l_inner_tv and both items of l_tv.
+        local l = l_tv.vval.v_list -- Contains the same (empty) inner list twice.
         eq(l.lv_first.li_tv.vval.v_list, l.lv_last.li_tv.vval.v_list)
 
+        -- Deep-copy, copyID=0: no reuse, each item is copied.
         local l_copy1 = tv_list_copy(nil, l, true, 0)
         neq(l_copy1.lv_first.li_tv.vval.v_list, l_copy1.lv_last.li_tv.vval.v_list)
         eq({ empty_list, empty_list }, lst2tbl(l_copy1))
 
+        -- Deep-copy, copyID=2: first copy marks the inner list; second item reuses/refs that copy.
         local l_copy2 = tv_list_copy(nil, l, true, 2)
         eq(l_copy2.lv_first.li_tv.vval.v_list, l_copy2.lv_last.li_tv.vval.v_list)
         eq({ empty_list, empty_list }, lst2tbl(l_copy2))
 
-        eq(3, l_inner_tv.vval.v_list.lv_refcount)
+        -- Deep-copy, copyID=2+2^32: copyID is 64 bits so doesn't overflow/wrap. #42231
+        local l_copy3 = tv_list_copy(nil, l, true, 2 + 0x100000000LL)
+        -- Regression test: a 32-bit copyID would truncate `2 + 2^32` to 2 and reuse l_copy2's copy.
+        neq(l_copy2.lv_first.li_tv.vval.v_list, l_copy3.lv_first.li_tv.vval.v_list)
+        -- copyID `2 + 2^32` is stored correctly; the second item reuses the first item's copy.
+        eq(l_copy3.lv_first.li_tv.vval.v_list, l_copy3.lv_last.li_tv.vval.v_list)
+
+        eq(3, l_inner_tv.vval.v_list.lv_refcount) -- Deep copies don't reference the original.
       end)
       itp('works with self-referencing list with copyID', function()
         local l_tv = lua2typvalt(empty_list)
@@ -2319,7 +2329,7 @@ describe('typval.c', function()
           return lib.tv_dict_extend(d1, d2, action)
         end, emsg)
       end
-      pending('works (skip due to flakiness)', function()
+      itp('works', function()
         local d1 = dict()
         alloc_log:check({ a.dict(d1) })
         eq({}, dct2tbl(d1))
@@ -2727,7 +2737,11 @@ describe('typval.c', function()
           local tv = lua2typvalt(v[1])
           local alloc_rets = {}
           alloc_log:check(get_alloc_rets((v[2] or defalloc)(tv), alloc_rets))
+          local container = tv.v_type == lib.VAR_LIST or tv.v_type == lib.VAR_DICT
+          local copyID = lib.get_copyID()
           lib.tv_clear(tv)
+          -- Only containers consume a copyID (each get_copyID() probe consumes one). #42231
+          eq(copyID + (container and 4 or 2), lib.get_copyID())
           alloc_log:check((v[3] or deffrees)(alloc_rets))
         end
         eq(1, ll_l.lv_refcount)
@@ -2896,12 +2910,9 @@ describe('typval.c', function()
         eq(false, tv_check_lock(lib.VAR_UNLOCKED, 'test', 3))
         eq(true, tv_check_lock(lib.VAR_LOCKED, 'test', 3, 'E741: Value is locked: tes'))
         eq(true, tv_check_lock(lib.VAR_FIXED, 'test', 3, 'E742: Cannot change value of tes'))
-        eq(true, tv_check_lock(lib.VAR_LOCKED, nil, 0, 'E741: Value is locked: Unknown'))
-        eq(true, tv_check_lock(lib.VAR_FIXED, nil, 0, 'E742: Cannot change value of Unknown'))
-        eq(
-          true,
-          tv_check_lock(lib.VAR_LOCKED, nil, lib.kTVCstring, 'E741: Value is locked: Unknown')
-        )
+        eq(true, tv_check_lock(lib.VAR_LOCKED, nil, 0, 'E741: Value is locked'))
+        eq(true, tv_check_lock(lib.VAR_FIXED, nil, 0, 'E742: Cannot change value'))
+        eq(true, tv_check_lock(lib.VAR_LOCKED, nil, lib.kTVCstring, 'E741: Value is locked'))
         eq(
           true,
           tv_check_lock(lib.VAR_FIXED, 'test', lib.kTVCstring, 'E742: Cannot change value of test')
@@ -3207,7 +3218,7 @@ describe('typval.c', function()
         end)
       end)
       describe('lnum()', function()
-        pending('works (skip due to flakiness)', function()
+        itp('works', function()
           for _, v in ipairs({
             { lib.VAR_NUMBER, { v_number = 42 }, nil, 42 },
             { lib.VAR_STRING, { v_string = to_cstr('100500') }, nil, 100500 },
@@ -3336,7 +3347,7 @@ describe('typval.c', function()
         end
       end
       describe('string()', function()
-        pending('works (skip due to flakiness)', function()
+        itp('works', function()
           local buf = lib.tv_get_string(lua2typvalt(int(1)))
           local buf_chk = lib.tv_get_string_chk(lua2typvalt(int(1)))
           neq(buf, buf_chk)

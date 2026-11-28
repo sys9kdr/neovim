@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local api, clear, eq = n.api, n.clear, t.eq
 local eval, exec, feed = n.eval, n.exec, n.feed
 local exec_lua = n.exec_lua
@@ -18,8 +19,6 @@ describe('Signs', function()
       [102] = { foreground = Screen.colors.Brown, background = Screen.colors.Yellow },
       [103] = { background = Screen.colors.Yellow, reverse = true },
       [104] = { reverse = true, foreground = Screen.colors.Grey100, background = Screen.colors.Red },
-      [105] = { bold = true, background = Screen.colors.Red1, foreground = Screen.colors.Gray100 },
-      [106] = { foreground = Screen.colors.Brown, reverse = true },
     }
   end)
 
@@ -125,14 +124,7 @@ describe('Signs', function()
       ]])
       -- Check that 'statuscolumn' correctly applies numhl
       exec('set statuscolumn=%s%=%l\\ ')
-      screen:expect([[
-        {102:>>}{8:  1 }a                                              |
-        {7:  }{8:  2 }{9:b                                              }|
-        {7:  }{13:  3 }c                                              |
-        {101:>>}{13:  4 }{9:^                                               }|
-        {1:~                                                    }|*9
-                                                             |
-      ]])
+      screen:expect_unchanged()
     end)
 
     it('highlights the cursorline sign with culhl', function()
@@ -170,7 +162,7 @@ describe('Signs', function()
       exec('set cursorline cursorlineopt=line')
       screen:expect([[
         {101:>>}a                                                  |
-        {101:>>}{21:^b                                                  }|
+        {9:>>}{21:^b                                                  }|
         {101:>>}c                                                  |
         {1:~                                                    }|*10
                                                              |
@@ -189,14 +181,7 @@ describe('Signs', function()
 
       -- Check that 'statuscolumn' cursorline/signcolumn highlights are the same (#21726)
       exec('set statuscolumn=%s')
-      screen:expect([[
-        {102:>>}a                                                  |
-        {105:>>}^b                                                  |
-        {102:>>}c                                                  |
-        {106:  }                                                   |
-        {1:~                                                    }|*9
-                                                             |
-      ]])
+      screen:expect_unchanged()
     end)
 
     it('multiple signs #9295', function()
@@ -375,6 +360,7 @@ describe('Signs', function()
       ]])
     end)
 
+    -- oldtest: Test_sign_number_without_signtext()
     it('ignores signs with no icon and text when calculating the signcolumn width', function()
       feed('ia<cr>b<cr>c<cr><esc>')
       exec([[
@@ -443,7 +429,7 @@ describe('Signs', function()
       feed('<C-Y>')
       -- number column on virtual lines should be empty
       screen:expect([[
-        {8:    }VIRT LINES                                       |
+        {9:    }VIRT LINES                                       |
         {101: >> }aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
         {9:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
         {9:    }aa^a                                              |
@@ -461,13 +447,12 @@ describe('Signs', function()
       feed(':sign place<cr>')
       screen:expect([[
         {101:>>}                                                   |
-        {1:~                                                    }|*6
+        {1:~                                                    }|*7
         {3:                                                     }|
         :sign place                                          |
         {100:--- Signs ---}                                        |
-        {18:Signs for [NULL]:}                                    |
+        {18:Signs for Untitled:}                                  |
             line=1  id=100000  name=piet  priority=10        |
-                                                             |
         {6:Press ENTER or type command to continue}^              |
       ]])
 
@@ -569,9 +554,10 @@ describe('Signs', function()
     ]])
     exec('norm 2Gdd')
     exec('silent undo')
+    -- Nvim: undo restores the cursor to where "2Gdd" started (|restore-undo-cursor|).
     screen:expect([[
-      {7:  }1                                                  |
-      {7:S1}^2                                                  |
+      {7:  }^1                                                  |
+      {7:S1}2                                                  |
       {7:  }3                                                  |
       {7:  }4                                                  |
       {1:~                                                    }|*9
@@ -695,6 +681,62 @@ describe('Signs', function()
       {7:! }^500                     │{7:  }5                       |
       {3:[No Name] [+]              }{2:[No Name] [+]             }|
       :lua log, needs_clear = {}, true                     |
+    ]])
+  end)
+
+  it('signcolumn tracking does not consider signs beyond eob', function()
+    api.nvim_set_option_value('signcolumn', 'auto:2', {})
+    api.nvim_buf_set_extmark(0, api.nvim_create_namespace(''), 1, 0, { sign_text = 's' })
+    api.nvim_buf_set_lines(0, 0, -1, false, {})
+    n.assert_alive()
+  end)
+
+  it("with line that doesn't fit in window", function()
+    screen:try_resize(40, 9)
+    api.nvim_set_option_value('foldcolumn', '1', {})
+    api.nvim_set_option_value('number', true, {})
+    api.nvim_set_option_value('signcolumn', 'yes:2', {})
+    api.nvim_set_hl(0, 'FoldColumn', { link = 'StatusLine' })
+    api.nvim_buf_set_lines(
+      0,
+      0,
+      -1,
+      false,
+      { ('a'):rep(90), ('b'):rep(90), ('c'):rep(90), ('d'):rep(90), ('e'):rep(90) }
+    )
+    screen:expect([[
+      {3: }{7:    }{8:  1 }^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaa   |
+      {3: }{7:    }{8:  2 }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbb   |
+      {3: }{7:    }{8:  3 }ccccccccccccccccccccccccccccccc|
+      {3: }{7:    }{8:    }cccccccccccccccccccccccccccc{1:@@@}|
+                                              |
+    ]])
+    api.nvim_set_option_value('display', 'truncate', {})
+    screen:expect([[
+      {3: }{7:    }{8:  1 }^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaa   |
+      {3: }{7:    }{8:  2 }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbb   |
+      {3: }{7:    }{8:  3 }ccccccccccccccccccccccccccccccc|
+      {1:@@@                                     }|
+                                              |
+    ]])
+    api.nvim_set_option_value('display', '', {})
+    screen:expect([[
+      {3: }{7:    }{8:  1 }^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+      {3: }{7:    }{8:    }aaaaaaaaaaaaaaaaaaaaaaaaaaaa   |
+      {3: }{7:    }{8:  2 }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|
+      {3: }{7:    }{8:    }bbbbbbbbbbbbbbbbbbbbbbbbbbbb   |
+      {3: }{7:    }{8:    }{1:@                              }|*2
+                                              |
     ]])
   end)
 end)

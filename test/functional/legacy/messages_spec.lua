@@ -1,11 +1,14 @@
+local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each, finally = t.describe, t.it, t.before_each, t.finally
 local clear = n.clear
 local command = n.command
 local exec = n.exec
 local feed = n.feed
 local api = n.api
+local fn = n.fn
 local nvim_dir = n.nvim_dir
 local assert_alive = n.assert_alive
 
@@ -14,8 +17,47 @@ before_each(clear)
 describe('messages', function()
   local screen
 
+  -- oldtest: Test_spacing_between_mode_and_recording_mode()
+  it('spacing between mode and recording mode', function()
+    screen = Screen.new(55, 10)
+    command('set noshowcmd laststatus=2')
+
+    local reg = 'q'
+    local modes = {
+      { key = 'i', name = 'INSERT' },
+      { key = 'v', name = 'VISUAL' },
+      { key = 'V', name = 'VISUAL LINE' },
+      { key = '\022', name = 'VISUAL BLOCK' },
+      { key = 'R', name = 'REPLACE' },
+    }
+
+    for _, mode in ipairs(modes) do
+      -- Start recording into `reg` and enter `mode.name` mode.
+      feed('q' .. reg .. mode.key)
+      screen:expect(([[
+        {MATCH:.*}|
+        {1:~                                                      }|*7
+        {3:[No Name]                                              }|
+        {5:-- %s -- recording @%s}{MATCH:%%s*}|
+      ]]):format(mode.name, reg))
+
+      -- Ensure no space-prefix is present after leaving `mode.name` mode.
+      feed('<Esc>')
+      screen:expect(([[
+        {MATCH:.*}|
+        {1:~                                                      }|*7
+        {3:[No Name]                                              }|
+        {5:recording @%s}{MATCH:%%s*}|
+      ]]):format(reg))
+
+      -- Stop recording.
+      feed('q')
+    end
+  end)
+
   -- oldtest: Test_warning_scroll()
   it('a warning causes scrolling if and only if it has a stacktrace', function()
+    t.skip(t.is_arch('s390x'), 'timing-sensitive test unreliable on s390x')
     screen = Screen.new(75, 6)
 
     -- When the warning comes from a script, messages are scrolled so that the
@@ -87,6 +129,33 @@ describe('messages', function()
     ]])
   end)
 
+  -- oldtest: Test_mode_cleared_after_silent_message()
+  it('mode is cleared properly after silent message', function()
+    screen = Screen.new(60, 10)
+    exec([[
+      edit XsilentMessageMode.txt
+      call setline(1, 'foobar')
+      autocmd TextChanged * silent update
+    ]])
+    finally(function()
+      os.remove('XsilentMessageMode.txt')
+    end)
+
+    feed('v')
+    screen:expect([[
+      {17:^f}oobar                                                      |
+      {1:~                                                           }|*8
+      {5:-- VISUAL --}                                                |
+    ]])
+
+    feed('d')
+    screen:expect([[
+      ^oobar                                                       |
+      {1:~                                                           }|*8
+                                                                  |
+    ]])
+  end)
+
   describe('more prompt', function()
     before_each(function()
       command('set more')
@@ -95,10 +164,6 @@ describe('messages', function()
     -- oldtest: Test_message_more()
     it('works', function()
       screen = Screen.new(75, 6)
-      screen:set_default_attr_ids({
-        [1] = { bold = true, foreground = Screen.colors.SeaGreen }, -- MoreMsg
-        [2] = { foreground = Screen.colors.Brown }, -- LineNr
-      })
 
       command('call setline(1, range(1, 100))')
 
@@ -113,196 +178,236 @@ describe('messages', function()
       ]])
       feed('\n')
       screen:expect([[
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
 
       feed('?')
       screen:expect([[
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {1:-- More -- SPACE/d/j: screen/page/line down, b/u/k: up, q: quit }^           |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {6:-- More -- SPACE/d/j: screen/page/line down, b/u/k: up, q: quit }^           |
       ]])
 
       -- Down a line with j, <CR>, <NL> or <Down>.
       feed('j')
       screen:expect([[
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {2:  6 }6                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {8:  6 }6                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<NL>')
       screen:expect([[
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {2:  6 }6                                                                      |
-        {2:  7 }7                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {8:  6 }6                                                                      |
+        {8:  7 }7                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<CR>')
       screen:expect([[
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {2:  6 }6                                                                      |
-        {2:  7 }7                                                                      |
-        {2:  8 }8                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {8:  6 }6                                                                      |
+        {8:  7 }7                                                                      |
+        {8:  8 }8                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<Down>')
       screen:expect([[
-        {2:  5 }5                                                                      |
-        {2:  6 }6                                                                      |
-        {2:  7 }7                                                                      |
-        {2:  8 }8                                                                      |
-        {2:  9 }9                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  5 }5                                                                      |
+        {8:  6 }6                                                                      |
+        {8:  7 }7                                                                      |
+        {8:  8 }8                                                                      |
+        {8:  9 }9                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
 
-      -- Down a screen with <Space>, f, or <PageDown>.
+      -- Down a screen with <Space>, f, <C-F>, or <PageDown>.
       feed('f')
       screen:expect([[
-        {2: 10 }10                                                                     |
-        {2: 11 }11                                                                     |
-        {2: 12 }12                                                                     |
-        {2: 13 }13                                                                     |
-        {2: 14 }14                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 10 }10                                                                     |
+        {8: 11 }11                                                                     |
+        {8: 12 }12                                                                     |
+        {8: 13 }13                                                                     |
+        {8: 14 }14                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
-      feed('<Space>')
+      feed('\6')
       screen:expect([[
-        {2: 15 }15                                                                     |
-        {2: 16 }16                                                                     |
-        {2: 17 }17                                                                     |
-        {2: 18 }18                                                                     |
-        {2: 19 }19                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 15 }15                                                                     |
+        {8: 16 }16                                                                     |
+        {8: 17 }17                                                                     |
+        {8: 18 }18                                                                     |
+        {8: 19 }19                                                                     |
+        {6:-- More --}^                                                                 |
+      ]])
+      feed(' ')
+      screen:expect([[
+        {8: 20 }20                                                                     |
+        {8: 21 }21                                                                     |
+        {8: 22 }22                                                                     |
+        {8: 23 }23                                                                     |
+        {8: 24 }24                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<PageDown>')
       screen:expect([[
-        {2: 20 }20                                                                     |
-        {2: 21 }21                                                                     |
-        {2: 22 }22                                                                     |
-        {2: 23 }23                                                                     |
-        {2: 24 }24                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 25 }25                                                                     |
+        {8: 26 }26                                                                     |
+        {8: 27 }27                                                                     |
+        {8: 28 }28                                                                     |
+        {8: 29 }29                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
 
       -- Down a page (half a screen) with d.
       feed('d')
       screen:expect([[
-        {2: 23 }23                                                                     |
-        {2: 24 }24                                                                     |
-        {2: 25 }25                                                                     |
-        {2: 26 }26                                                                     |
-        {2: 27 }27                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 28 }28                                                                     |
+        {8: 29 }29                                                                     |
+        {8: 30 }30                                                                     |
+        {8: 31 }31                                                                     |
+        {8: 32 }32                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
 
       -- Down all the way with 'G'.
       feed('G')
       screen:expect([[
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {2: 99 }99                                                                     |
-        {2:100 }100                                                                    |
-        {1:Press ENTER or type command to continue}^                                    |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {8: 99 }99                                                                     |
+        {8:100 }100                                                                    |
+        {6:Press ENTER or type command to continue}^                                    |
       ]])
 
       -- Up a line k, <BS> or <Up>.
       feed('k')
       screen:expect([[
-        {2: 95 }95                                                                     |
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {2: 99 }99                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 95 }95                                                                     |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {8: 99 }99                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<BS>')
       screen:expect([[
-        {2: 94 }94                                                                     |
-        {2: 95 }95                                                                     |
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 94 }94                                                                     |
+        {8: 95 }95                                                                     |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<Up>')
       screen:expect([[
-        {2: 93 }93                                                                     |
-        {2: 94 }94                                                                     |
-        {2: 95 }95                                                                     |
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 93 }93                                                                     |
+        {8: 94 }94                                                                     |
+        {8: 95 }95                                                                     |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
 
-      -- Up a screen with b or <PageUp>.
+      -- Up a screen with b, <C-B> or <PageUp>.
       feed('b')
       screen:expect([[
-        {2: 88 }88                                                                     |
-        {2: 89 }89                                                                     |
-        {2: 90 }90                                                                     |
-        {2: 91 }91                                                                     |
-        {2: 92 }92                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 88 }88                                                                     |
+        {8: 89 }89                                                                     |
+        {8: 90 }90                                                                     |
+        {8: 91 }91                                                                     |
+        {8: 92 }92                                                                     |
+        {6:-- More --}^                                                                 |
+      ]])
+      feed('\2')
+      screen:expect([[
+        {8: 83 }83                                                                     |
+        {8: 84 }84                                                                     |
+        {8: 85 }85                                                                     |
+        {8: 86 }86                                                                     |
+        {8: 87 }87                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
       feed('<PageUp>')
       screen:expect([[
-        {2: 83 }83                                                                     |
-        {2: 84 }84                                                                     |
-        {2: 85 }85                                                                     |
-        {2: 86 }86                                                                     |
-        {2: 87 }87                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 78 }78                                                                     |
+        {8: 79 }79                                                                     |
+        {8: 80 }80                                                                     |
+        {8: 81 }81                                                                     |
+        {8: 82 }82                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
 
       -- Up a page (half a screen) with u.
       feed('u')
       screen:expect([[
-        {2: 80 }80                                                                     |
-        {2: 81 }81                                                                     |
-        {2: 82 }82                                                                     |
-        {2: 83 }83                                                                     |
-        {2: 84 }84                                                                     |
-        {1:-- More --}^                                                                 |
+        {8: 75 }75                                                                     |
+        {8: 76 }76                                                                     |
+        {8: 77 }77                                                                     |
+        {8: 78 }78                                                                     |
+        {8: 79 }79                                                                     |
+        {6:-- More --}^                                                                 |
+      ]])
+
+      -- Test <C-F> and <C-B> as keycodes instead of raw control chars.
+      feed('<C-F>')
+      screen:expect([[
+        {8: 80 }80                                                                     |
+        {8: 81 }81                                                                     |
+        {8: 82 }82                                                                     |
+        {8: 83 }83                                                                     |
+        {8: 84 }84                                                                     |
+        {6:-- More --}^                                                                 |
+      ]])
+      feed('<C-B>')
+      screen:expect([[
+        {8: 75 }75                                                                     |
+        {8: 76 }76                                                                     |
+        {8: 77 }77                                                                     |
+        {8: 78 }78                                                                     |
+        {8: 79 }79                                                                     |
+        {6:-- More --}^                                                                 |
       ]])
 
       -- Up all the way with 'g'.
       feed('g')
       screen:expect([[
         :%p#                                                                       |
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
 
-      -- All the way down. Pressing f should do nothing but pressing
+      -- All the way down. Pressing f or CTRL-F should do nothing but pressing
       -- space should end the more prompt.
       feed('G')
       screen:expect([[
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {2: 99 }99                                                                     |
-        {2:100 }100                                                                    |
-        {1:Press ENTER or type command to continue}^                                    |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {8: 99 }99                                                                     |
+        {8:100 }100                                                                    |
+        {6:Press ENTER or type command to continue}^                                    |
       ]])
       feed('f')
+      screen:expect_unchanged()
+      feed('<C-F>')
       screen:expect_unchanged()
       feed('<Space>')
       screen:expect([[
@@ -317,34 +422,34 @@ describe('messages', function()
       -- Pressing g< shows the previous command output.
       feed('g<lt>')
       screen:expect([[
-        {2: 96 }96                                                                     |
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {2: 99 }99                                                                     |
-        {2:100 }100                                                                    |
-        {1:Press ENTER or type command to continue}^                                    |
+        {8: 96 }96                                                                     |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {8: 99 }99                                                                     |
+        {8:100 }100                                                                    |
+        {6:Press ENTER or type command to continue}^                                    |
       ]])
 
       -- A command line that doesn't print text is appended to scrollback,
       -- even if it invokes a nested command line.
       feed([[:<C-R>=':'<CR>:<CR>g<lt>]])
       screen:expect([[
-        {2: 97 }97                                                                     |
-        {2: 98 }98                                                                     |
-        {2: 99 }99                                                                     |
-        {2:100 }100                                                                    |
+        {8: 97 }97                                                                     |
+        {8: 98 }98                                                                     |
+        {8: 99 }99                                                                     |
+        {8:100 }100                                                                    |
         :::                                                                        |
-        {1:Press ENTER or type command to continue}^                                    |
+        {6:Press ENTER or type command to continue}^                                    |
       ]])
 
       feed(':%p#\n')
       screen:expect([[
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
 
       -- Stop command output with q, <Esc> or CTRL-C.
@@ -361,30 +466,75 @@ describe('messages', function()
       -- Execute a : command from the more prompt
       feed(':%p#\n')
       screen:expect([[
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
-        {1:-- More --}^                                                                 |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
+        {6:-- More --}^                                                                 |
       ]])
       feed(':')
       screen:expect([[
-        {2:  1 }1                                                                      |
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
+        {8:  1 }1                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
         :^                                                                          |
       ]])
       feed("echo 'Hello'\n")
       screen:expect([[
-        {2:  2 }2                                                                      |
-        {2:  3 }3                                                                      |
-        {2:  4 }4                                                                      |
-        {2:  5 }5                                                                      |
+        {8:  2 }2                                                                      |
+        {8:  3 }3                                                                      |
+        {8:  4 }4                                                                      |
+        {8:  5 }5                                                                      |
         Hello                                                                      |
-        {1:Press ENTER or type command to continue}^                                    |
+        {6:Press ENTER or type command to continue}^                                    |
+      ]])
+    end)
+
+    -- oldtest: Test_message_more_recording()
+    it("hitting 'q' at hit-enter prompt does not start recording", function()
+      screen = Screen.new(60, 6)
+      command('call setline(1, range(1, 100))')
+      feed(':%p\n')
+      screen:expect([[
+        1                                                           |
+        2                                                           |
+        3                                                           |
+        4                                                           |
+        5                                                           |
+        {6:-- More --}^                                                  |
+      ]])
+      feed('G')
+      screen:expect([[
+        96                                                          |
+        97                                                          |
+        98                                                          |
+        99                                                          |
+        100                                                         |
+        {6:Press ENTER or type command to continue}^                     |
+      ]])
+
+      -- Hitting 'q' at the end of the more prompt should not start recording
+      feed('q')
+      screen:expect([[
+        96                                                          |
+        97                                                          |
+        98                                                          |
+        99                                                          |
+        ^100                                                         |
+                                                                    |
+      ]])
+      -- Hitting 'k' now should move the cursor up instead of recording keys
+      feed('k')
+      screen:expect([[
+        96                                                          |
+        97                                                          |
+        98                                                          |
+        ^99                                                          |
+        100                                                         |
+                                                                    |
       ]])
     end)
 
@@ -726,6 +876,120 @@ describe('messages', function()
       ^                                             |
       {1:~                                            }|*4
                                                    |
+    ]])
+  end)
+
+  -- oldtest: Test_long_formatprg_no_hit_enter()
+  it("long 'formatprg' doesn't cause hit-enter prompt or wrong cursor pos", function()
+    t.skip(fn.executable('sed') == 0, 'missing "sed" command')
+
+    screen = Screen.new(75, 10)
+    exec([[
+      setlocal scrolloff=0
+      call setline(1, range(1, 40))
+      let &l:formatprg = $'sed{repeat(' ', &columns)}p'
+      normal 20Gmz
+      normal 10Gzt
+    ]])
+    screen:expect([[
+      ^10                                                                         |
+      11                                                                         |
+      12                                                                         |
+      13                                                                         |
+      14                                                                         |
+      15                                                                         |
+      16                                                                         |
+      17                                                                         |
+      18                                                                         |
+                                                                                 |
+    ]])
+    feed('gq2j')
+    screen:expect([[
+      10                                                                         |*2
+      11                                                                         |*2
+      12                                                                         |
+      ^12                                                                         |
+      13                                                                         |
+      14                                                                         |
+      15                                                                         |
+                                                                                 |
+    ]])
+    feed(':messages<CR>')
+    screen:expect([[
+      10                                                                         |*2
+      11                                                                         |*2
+      12                                                                         |
+      ^12                                                                         |
+      13                                                                         |
+      14                                                                         |
+      15                                                                         |
+      3 lines filtered                                                           |
+    ]])
+  end)
+
+  -- oldtest: Test_hit_enter_during_mapping()
+  it('hit-enter prompt during a mapping', function()
+    screen = Screen.new(75, 10)
+    exec([[
+      set ruler
+      call setline(1, range(1, 20))
+      " The 8-line :echo leads to a hit-enter prompt.
+      nnoremap X :echo "a\nb\nc\nd\ne\nf\ng\nh"<CR>gg
+      nnoremap \b :echo "a\nb\nc\nd\ne\nf\ng\nh"<CR>:b<Space>
+      normal! 10G
+    ]])
+    t.eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
+    t.eq({ 10, 0 }, api.nvim_win_get_cursor(0))
+
+    feed('X')
+    -- Without the fix the hit-enter prompt eats the mapping's "g" keys and the
+    -- cursor stays put.  With the fix "gg" runs and moves the cursor to line 1.
+    t.eq({ mode = 'n', blocking = false }, api.nvim_get_mode())
+    t.eq({ 1, 0 }, api.nvim_win_get_cursor(0))
+
+    -- If a mapping starts cmdline after multiline messages exceeding 'cmdheight',
+    -- the messages should still be visible.
+    feed('\\b')
+    screen:expect([[
+      {3:                                                                           }|
+      a                                                                          |
+      b                                                                          |
+      c                                                                          |
+      d                                                                          |
+      e                                                                          |
+      f                                                                          |
+      g                                                                          |
+      h                                                                          |
+      :b ^                                                                        |
+    ]])
+  end)
+
+  -- oldtest: Test_fileinfo_after_last_bd()
+  it('fileinfo is shown after :bd on last listed buffer', function()
+    screen = Screen.new(50, 10)
+    exec([[
+      set shortmess-=F
+      edit xxx
+      edit yyy
+    ]])
+    screen:expect([[
+      ^                                                  |
+      {1:~                                                 }|*8
+      "yyy" [New]                                       |
+    ]])
+
+    command('bd')
+    screen:expect([[
+      ^                                                  |
+      {1:~                                                 }|*8
+      "xxx" [New] --No lines in buffer--                |
+    ]])
+
+    command('bd')
+    screen:expect([[
+      ^                                                  |
+      {1:~                                                 }|*8
+      "[No Name]" --No lines in buffer--                |
     ]])
   end)
 end)

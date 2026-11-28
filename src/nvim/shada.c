@@ -23,6 +23,7 @@
 #include "nvim/eval/encode.h"
 #include "nvim/eval/typval.h"
 #include "nvim/eval/typval_defs.h"
+#include "nvim/eval/vars.h"
 #include "nvim/ex_cmds.h"
 #include "nvim/ex_cmds_defs.h"
 #include "nvim/ex_docmd.h"
@@ -43,7 +44,6 @@
 #include "nvim/msgpack_rpc/packer_defs.h"
 #include "nvim/msgpack_rpc/unpacker.h"
 #include "nvim/normal_defs.h"
-#include "nvim/ops.h"
 #include "nvim/option.h"
 #include "nvim/option_vars.h"
 #include "nvim/os/fileio.h"
@@ -57,6 +57,7 @@
 #include "nvim/path.h"
 #include "nvim/pos_defs.h"
 #include "nvim/regexp.h"
+#include "nvim/register.h"
 #include "nvim/search.h"
 #include "nvim/shada.h"
 #include "nvim/strings.h"
@@ -102,9 +103,9 @@
 //   E577: Illegal register name
 //   E886: Can't rename viminfo file to %s!
 //   E929: Too many viminfo temp files, like %s!
-// Now only six of them are used:
+// Now only seven of them are used:
 //   E137: ShaDa file is not writeable (for pre-open checks)
-//   E929: All %s.tmp.X files exist, cannot write ShaDa file!
+//   E138: All %s.tmp.X files exist, cannot write ShaDa file!
 //   RCERR (E576) for critical read errors.
 //   RNERR (E136) for various errors when renaming.
 //   RERR (E575) for various errors inside read ShaDa file.
@@ -230,6 +231,10 @@ enum SRNIFlags {
 /// Structure defining a single ShaDa file entry
 typedef struct {
   ShadaEntryType type;
+  // If the entry was read from file, string data will be allocated and needs to be freed.
+  // Entries can also be constructed from nvim internal data structures (like registers)
+  // and reference their allocated strings. then shada code must not attempt to free these.
+  bool can_free_entry;
   Timestamp timestamp;
   union {
     Dict header;
@@ -279,7 +284,6 @@ typedef struct {
 /// One entry in sized linked list
 typedef struct hm_llist_entry {
   ShadaEntry data;              ///< Entry data.
-  bool can_free_entry;          ///< True if data can be freed.
   struct hm_llist_entry *next;  ///< Pointer to next entry or NULL.
   struct hm_llist_entry *prev;  ///< Pointer to previous entry or NULL.
 } HMLListEntry;
@@ -308,16 +312,10 @@ typedef struct {
   uint8_t history_type;
 } HistoryMergerState;
 
-/// ShadaEntry structure that knows whether it should be freed
-typedef struct {
-  ShadaEntry data;      ///< ShadaEntry data.
-  bool can_free_entry;  ///< True if entry can be freed.
-} PossiblyFreedShadaEntry;
-
 /// Structure that holds one file marks.
 typedef struct {
-  PossiblyFreedShadaEntry marks[NLOCALMARKS];  ///< All file marks.
-  PossiblyFreedShadaEntry changes[JUMPLISTSIZE];  ///< All file changes.
+  ShadaEntry marks[NLOCALMARKS];  ///< All file marks.
+  ShadaEntry changes[JUMPLISTSIZE];  ///< All file changes.
   size_t changes_size;  ///< Number of changes occupied.
   ShadaEntry *additional_marks;  ///< All marks with unknown names.
   size_t additional_marks_size;  ///< Size of the additional_marks array.
@@ -329,21 +327,19 @@ typedef struct {
 /// Before actually writing most of the data is read to this structure.
 typedef struct {
   HistoryMergerState hms[HIST_COUNT];  ///< Structures for history merging.
-  PossiblyFreedShadaEntry global_marks[NMARKS];  ///< Named global marks.
-  PossiblyFreedShadaEntry numbered_marks[EXTRA_MARKS];  ///< Numbered marks.
-  PossiblyFreedShadaEntry registers[NUM_SAVED_REGISTERS];  ///< All registers.
-  PossiblyFreedShadaEntry jumps[JUMPLISTSIZE];  ///< All dumped jumps.
+  ShadaEntry global_marks[NMARKS];  ///< Named global marks.
+  ShadaEntry numbered_marks[EXTRA_MARKS];  ///< Numbered marks.
+  ShadaEntry registers[NUM_SAVED_REGISTERS];  ///< All registers.
+  ShadaEntry jumps[JUMPLISTSIZE];  ///< All dumped jumps.
   size_t jumps_size;  ///< Number of jumps occupied.
-  PossiblyFreedShadaEntry search_pattern;  ///< Last search pattern.
-  PossiblyFreedShadaEntry sub_search_pattern;  ///< Last s/ search pattern.
-  PossiblyFreedShadaEntry replacement;  ///< Last s// replacement string.
+  ShadaEntry search_pattern;  ///< Last search pattern.
+  ShadaEntry sub_search_pattern;  ///< Last s/ search pattern.
+  ShadaEntry replacement;  ///< Last s// replacement string.
   Set(cstr_t) dumped_variables;  ///< Names of already dumped variables.
   PMap(cstr_t) file_marks;  ///< All file marks.
 } WriteMergerState;
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "shada.c.generated.h"
-#endif
+#include "shada.c.generated.h"
 
 #define DEF_SDE(name, attr, ...) \
   [kSDItem##name] = { \
@@ -468,9 +464,7 @@ static inline void hmll_remove(HMLList *const hmll, HMLListEntry *const hmll_ent
     hmll_entry->prev->next = hmll_entry->next;
   }
   hmll->num_entries--;
-  if (hmll_entry->can_free_entry) {
-    shada_free_shada_entry(&hmll_entry->data);
-  }
+  shada_free_shada_entry(&hmll_entry->data);
 }
 
 /// Insert entry to the linked list
@@ -479,9 +473,7 @@ static inline void hmll_remove(HMLList *const hmll, HMLListEntry *const hmll_ent
 /// @param[in]   hmll_entry      Entry to insert after or NULL if it is needed
 ///                              to insert at the first entry.
 /// @param[in]   data            Data to insert.
-/// @param[in]   can_free_entry  True if data can be freed.
-static inline void hmll_insert(HMLList *const hmll, HMLListEntry *hmll_entry, const ShadaEntry data,
-                               const bool can_free_entry)
+static inline void hmll_insert(HMLList *const hmll, HMLListEntry *hmll_entry, const ShadaEntry data)
   FUNC_ATTR_NONNULL_ARG(1)
 {
   if (hmll->num_entries == hmll->size) {
@@ -503,7 +495,6 @@ static inline void hmll_insert(HMLList *const hmll, HMLListEntry *hmll_entry, co
     hmll->free_entry = NULL;
   }
   target_entry->data = data;
-  target_entry->can_free_entry = can_free_entry;
   bool new_item = false;
   ptr_t *val = pmap_put_ref(cstr_t)(&hmll->contained_entries, data.data.history_item.string,
                                     NULL, &new_item);
@@ -550,19 +541,16 @@ static ShaDaReadResult sd_reader_skip(FileDescriptor *const sd_reader, const siz
 {
   const ptrdiff_t skip_bytes = file_skip(sd_reader, offset);
   if (skip_bytes < 0) {
-    semsg(_(SERR "System error while skipping in ShaDa file: %s"),
-          os_strerror((int)skip_bytes));
+    semsg(_(SERR "System error while skipping in ShaDa file: %s"), os_strerror((int)skip_bytes));
     return kSDReadStatusReadError;
   } else if (skip_bytes != (ptrdiff_t)offset) {
     assert(skip_bytes < (ptrdiff_t)offset);
     if (file_eof(sd_reader)) {
-      semsg(_(RCERR "Error while reading ShaDa file: "
-              "last entry specified that it occupies %" PRIu64 " bytes, "
+      semsg(_(RCERR "Reading ShaDa file: last entry specified that it occupies %" PRIu64 " bytes, "
               "but file ended earlier"),
             (uint64_t)offset);
     } else {
-      semsg(_(SERR "System error while skipping in ShaDa file: %s"),
-            _("too few bytes read"));
+      semsg(_(SERR "System error while skipping in ShaDa file: %s"), _("too few bytes read"));
     }
     return kSDReadStatusNotShaDa;
   }
@@ -570,22 +558,14 @@ static ShaDaReadResult sd_reader_skip(FileDescriptor *const sd_reader, const siz
 }
 
 /// Wrapper for closing file descriptors
-static void close_file(FileDescriptor *cookie)
+static int close_file(FileDescriptor *cookie)
 {
   const int error = file_close(cookie, !!p_fs);
   if (error != 0) {
     semsg(_(SERR "System error while closing ShaDa file: %s"),
           os_strerror(error));
   }
-}
-
-/// Check whether writing to shada file was disabled ("-i NONE" or "--clean").
-///
-/// @return true if it was disabled, false otherwise.
-static bool shada_disabled(void)
-  FUNC_ATTR_PURE
-{
-  return strequal(p_shadafile, "NONE");
+  return error;
 }
 
 /// Read ShaDa file
@@ -597,11 +577,10 @@ static bool shada_disabled(void)
 static int shada_read_file(const char *const file, const int flags)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
-  if (shada_disabled()) {
+  char *const fname = shada_filename(file);
+  if (fname == NULL) {
     return FAIL;
   }
-
-  char *const fname = shada_filename(file);
 
   FileDescriptor sd_reader;
   int of_ret = file_open(&sd_reader, fname, kFileReadOnly, 0);
@@ -652,6 +631,7 @@ static const void *shada_hist_iter(const void *const iter, const uint8_t history
     *hist = (ShadaEntry) { .type = kSDItemMissing };
   } else {
     *hist = (ShadaEntry) {
+      .can_free_entry = zero,
       .type = kSDItemHistoryEntry,
       .timestamp = hist_he.timestamp,
       .data = {
@@ -683,15 +663,13 @@ static const void *shada_hist_iter(const void *const iter, const uint8_t history
 /// @param[in]      do_iter         Determines whether Neovim own history should
 ///                                 be used. Must be true only if inserting
 ///                                 entry from current Neovim history.
-/// @param[in]      can_free_entry  True if entry can be freed.
-static void hms_insert(HistoryMergerState *const hms_p, const ShadaEntry entry, const bool do_iter,
-                       const bool can_free_entry)
+static void hms_insert(HistoryMergerState *const hms_p, const ShadaEntry entry, const bool do_iter)
   FUNC_ATTR_NONNULL_ALL
 {
   if (do_iter) {
     while (hms_p->last_hist_entry.type != kSDItemMissing
            && hms_p->last_hist_entry.timestamp < entry.timestamp) {
-      hms_insert(hms_p, hms_p->last_hist_entry, false, hms_p->reading);
+      hms_insert(hms_p, hms_p->last_hist_entry, false);
       if (hms_p->iter == NULL) {
         hms_p->last_hist_entry.type = kSDItemMissing;
         break;
@@ -710,11 +688,8 @@ static void hms_insert(HistoryMergerState *const hms_p, const ShadaEntry entry, 
       hmll_remove(hmll, existing_entry);
     } else if (!do_iter && entry.timestamp == existing_entry->data.timestamp) {
       // Prefer entry from the current Neovim instance.
-      if (existing_entry->can_free_entry) {
-        shada_free_shada_entry(&existing_entry->data);
-      }
+      shada_free_shada_entry(&existing_entry->data);
       existing_entry->data = entry;
-      existing_entry->can_free_entry = can_free_entry;
       // Previous key was freed above, as part of freeing the ShaDa entry.
       *key_alloc = entry.data.history_item.string;
       return;
@@ -729,7 +704,7 @@ static void hms_insert(HistoryMergerState *const hms_p, const ShadaEntry entry, 
       break;
     }
   }
-  hmll_insert(hmll, insert_after, entry, can_free_entry);
+  hmll_insert(hmll, insert_after, entry);
 }
 
 /// Initialize the history merger
@@ -760,7 +735,7 @@ static inline void hms_insert_whole_neovim_history(HistoryMergerState *const hms
   FUNC_ATTR_NONNULL_ALL
 {
   while (hms_p->last_hist_entry.type != kSDItemMissing) {
-    hms_insert(hms_p, hms_p->last_hist_entry, false, hms_p->reading);
+    hms_insert(hms_p, hms_p->last_hist_entry, false);
     if (hms_p->iter == NULL) {
       break;
     }
@@ -828,11 +803,12 @@ static const void *var_shada_iter(const void *const iter, const char **const nam
   FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_NONNULL_ARG(2, 3)
 {
   const hashitem_T *hi;
-  const hashitem_T *hifirst = globvarht.ht_array;
-  const size_t hinum = (size_t)globvarht.ht_mask + 1;
+  hashtab_T *globvarht = get_globvar_ht();
+  const hashitem_T *hifirst = globvarht->ht_array;
+  const size_t hinum = (size_t)globvarht->ht_mask + 1;
   *name = NULL;
   if (iter == NULL) {
-    hi = globvarht.ht_array;
+    hi = globvarht->ht_array;
     while ((size_t)(hi - hifirst) < hinum
            && (HASHITEM_EMPTY(hi)
                || !(var_flavour(hi->hi_key) & flavour))) {
@@ -874,7 +850,7 @@ static buf_T *find_buffer(PMap(cstr_t) *const fname_bufs, const char *const fnam
 
   FOR_ALL_BUFFERS(buf) {
     if (buf->b_ffname != NULL) {
-      if (path_fnamecmp(fname, buf->b_ffname) == 0) {
+      if (path_equal(fname, buf->b_ffname, kPathCmpLiteral)) {
         *ref = buf;
         return buf;
       }
@@ -890,51 +866,38 @@ static inline bool marks_equal(const pos_T a, const pos_T b)
   return (a.lnum == b.lnum) && (a.col == b.col);
 }
 
-#define MERGE_JUMPS(jumps_size, jumps, jumps_type, timestamp_attr, mark_attr, \
-                    entry, fname_cond, free_func, fin_func, \
-                    idxadj_func, afterfree_func) \
-  do { \
-    const int jl_len = (int)(jumps_size); \
-    int i; \
-    for (i = jl_len; i > 0; i--) { \
-      const jumps_type jl_entry = (jumps)[i - 1]; \
-      if (jl_entry.timestamp_attr <= (entry).timestamp) { \
-        if (marks_equal(jl_entry.mark_attr, (entry).data.filemark.mark) \
-            && (fname_cond)) { \
-          i = -1; \
-        } \
-        break; \
-      } \
-    } \
-    if (i > 0) { \
-      if (jl_len == JUMPLISTSIZE) { \
-        free_func((jumps)[0]); \
-        i--; \
-        if (i > 0) { \
-          memmove(&(jumps)[0], &(jumps)[1], sizeof((jumps)[1]) * (size_t)i); \
-        } \
-      } else if (i != jl_len) { \
-        memmove(&(jumps)[i + 1], &(jumps)[i], \
-                sizeof((jumps)[0]) * (size_t)(jl_len - i)); \
-      } \
-    } else if (i == 0) { \
-      if (jl_len == JUMPLISTSIZE) { \
-        i = -1; \
-      } else if (jl_len > 0) { \
-        memmove(&(jumps)[1], &(jumps)[0], sizeof((jumps)[0]) * (size_t)jl_len); \
-      } \
-    } \
-    if (i != -1) { \
-      (jumps)[i] = fin_func(entry); \
-      if (jl_len < JUMPLISTSIZE) { \
-        (jumps_size)++; \
-      } \
-      idxadj_func(i); \
-    } else { \
-      shada_free_shada_entry(&(entry)); \
-      afterfree_func(entry); \
-    } \
-  } while (0)
+/// adjust "jumps_arr" to make space to insert an item just before the item at "i"
+/// (or after the last if i == jl_len)
+///
+/// Higher incidies indicate newer items. If the list is full, discard the oldest item
+/// (or don't insert the considered item if it is older)
+///
+/// @return the actual position a new item should be inserted or -1 if it shouldn't be inserted
+static int marklist_insert(void *jumps_arr, size_t jump_size, int jl_len, int i)
+{
+  char *jumps = (char *)jumps_arr;  // for pointer maffs
+  if (i > 0) {
+    if (jl_len == JUMPLISTSIZE) {
+      i--;
+      if (i > 0) {
+        // delete oldest item to make room for new element
+        memmove(jumps, jumps + jump_size, jump_size * (size_t)i);
+      }
+    } else if (i != jl_len) {
+      // insert at position i, move newer items out of the way
+      memmove(jumps + (size_t)(i + 1) * jump_size, jumps + (size_t)i * jump_size,
+              jump_size * (size_t)(jl_len - i));
+    }
+  } else if (i == 0) {
+    if (jl_len == JUMPLISTSIZE) {
+      return -1;  // don't insert, older than the entire list
+    } else if (jl_len > 0) {
+      // insert i as the oldest item
+      memmove(jumps + jump_size, jumps, jump_size * (size_t)jl_len);
+    }
+  }
+  return i;
+}
 
 /// Read data from ShaDa file
 ///
@@ -945,20 +908,21 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
 {
   list_T *oldfiles_list = get_vim_var_list(VV_OLDFILES);
   const bool force = flags & kShaDaForceit;
-  const bool get_old_files = (flags & (kShaDaGetOldfiles | kShaDaForceit)
-                              && (force || tv_list_len(oldfiles_list) == 0));
+  const bool get_old_files = (flags & kShaDaGetOldfiles)
+                             && (force || tv_list_len(oldfiles_list) == 0);
   const bool want_marks = flags & kShaDaWantMarks;
+  const bool no_opt = flags & kShaDaNoOpt;
   const unsigned srni_flags =
     (unsigned)(
                (flags & kShaDaWantInfo
                 ? (kSDReadUndisableableData
                    | kSDReadRegisters
                    | kSDReadGlobalMarks
-                   | (p_hi ? kSDReadHistory : 0)
-                   | (find_shada_parameter('!') != NULL
+                   | (p_hi && !(flags & kShaDaNoHistory) ? kSDReadHistory : 0)
+                   | (no_opt || find_shada_parameter('!') != NULL
                       ? kSDReadVariables
                       : 0)
-                   | (find_shada_parameter('%') != NULL
+                   | ((no_opt || find_shada_parameter('%') != NULL)
                       && ARGCOUNT == 0
                       ? kSDReadBufferList
                       : 0))
@@ -982,7 +946,7 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
   ShadaEntry cur_entry;
   Set(ptr_t) cl_bufs = SET_INIT;
   PMap(cstr_t) fname_bufs = MAP_INIT;
-  Set(cstr_t) oldfiles_set = SET_INIT;
+  Set(path_t) oldfiles_set = SET_INIT;
   if (get_old_files && (oldfiles_list == NULL || force)) {
     oldfiles_list = tv_list_alloc(kListLenUnknown);
     set_vim_var_list(VV_OLDFILES, oldfiles_list);
@@ -1069,7 +1033,7 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
       // string is close to useless: you can only use it with :& or :~ and
       // that’s all because s//~ is not available until the first call to
       // regtilde. Vim was not calling this for some reason.
-      regtilde(cur_entry.data.sub_string.sub, magic_isset(), false);
+      regtilde(cur_entry.data.sub_string.sub, p_magic, false);
       // Do not free shada entry: its allocated memory was saved above.
       break;
     case kSDItemHistoryEntry:
@@ -1077,36 +1041,39 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
         shada_free_shada_entry(&cur_entry);
         break;
       }
-      hms_insert(hms + cur_entry.data.history_item.histtype, cur_entry, true,
-                 true);
+      hms_insert(hms + cur_entry.data.history_item.histtype, cur_entry, true);
       // Do not free shada entry: its allocated memory was saved above.
       break;
-    case kSDItemRegister:
+    case kSDItemRegister: {
       if (cur_entry.data.reg.type != kMTCharWise
           && cur_entry.data.reg.type != kMTLineWise
           && cur_entry.data.reg.type != kMTBlockWise) {
         shada_free_shada_entry(&cur_entry);
         break;
       }
+      // reg are ns; shada stores seconds; Context/multicursor wants high-precision comparison.
+      const Timestamp reg_ts = (flags & kShaDaNanos)
+                               ? cur_entry.timestamp : cur_entry.timestamp * NS_PER_SEC;
       if (!force) {
         const yankreg_T *const reg = op_reg_get(cur_entry.data.reg.name);
-        if (reg == NULL || reg->timestamp >= cur_entry.timestamp) {
+        if (reg == NULL || reg->timestamp >= reg_ts) {
           shada_free_shada_entry(&cur_entry);
           break;
         }
       }
       if (!op_reg_set(cur_entry.data.reg.name, (yankreg_T) {
-        .y_array = cur_entry.data.reg.contents,
-        .y_size = cur_entry.data.reg.contents_size,
-        .y_type = cur_entry.data.reg.type,
-        .y_width = (colnr_T)cur_entry.data.reg.width,
-        .timestamp = cur_entry.timestamp,
-        .additional_data = cur_entry.additional_data,
-      }, cur_entry.data.reg.is_unnamed)) {
+          .y_array = cur_entry.data.reg.contents,
+          .y_size = cur_entry.data.reg.contents_size,
+          .y_type = cur_entry.data.reg.type,
+          .y_width = (colnr_T)cur_entry.data.reg.width,
+          .timestamp = reg_ts,
+          .additional_data = cur_entry.additional_data,
+        }, cur_entry.data.reg.is_unnamed)) {
         shada_free_shada_entry(&cur_entry);
       }
       // Do not free shada entry: its allocated memory was saved above.
       break;
+    }
     case kSDItemVariable:
       var_set_global(cur_entry.data.global_var.name,
                      cur_entry.data.global_var.value);
@@ -1135,24 +1102,38 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
           break;
         }
       } else {
-#define SDE_TO_XFMARK(entry) fm
-#define ADJUST_IDX(i) \
-  if (curwin->w_jumplistidx >= (i) \
-      && curwin->w_jumplistidx + 1 <= curwin->w_jumplistlen) { \
-    curwin->w_jumplistidx++; \
-  }
-#define DUMMY_AFTERFREE(entry)
-        MERGE_JUMPS(curwin->w_jumplistlen, curwin->w_jumplist, xfmark_T,
-                    fmark.timestamp, fmark.mark, cur_entry,
-                    (buf == NULL
-                     ? (jl_entry.fname != NULL
-                        && strcmp(fm.fname, jl_entry.fname) == 0)
-                     : fm.fmark.fnum == jl_entry.fmark.fnum),
-                    free_xfmark, SDE_TO_XFMARK, ADJUST_IDX, DUMMY_AFTERFREE);
-#undef SDE_TO_XFMARK
-#undef ADJUST_IDX
-#undef DUMMY_AFTERFREE
+        int i;
+        for (i = curwin->w_jumplistlen; i > 0; i--) {
+          const xfmark_T jl_entry = curwin->w_jumplist[i - 1];
+          if (jl_entry.fmark.timestamp <= cur_entry.timestamp) {
+            if (marks_equal(jl_entry.fmark.mark, cur_entry.data.filemark.mark)
+                && (buf == NULL
+                    ? (jl_entry.fname != NULL && strcmp(fm.fname, jl_entry.fname) == 0)
+                    : fm.fmark.fnum == jl_entry.fmark.fnum)) {
+              i = -1;
+            }
+            break;
+          }
+        }
+        if (i > 0 && curwin->w_jumplistlen == JUMPLISTSIZE) {
+          free_xfmark(curwin->w_jumplist[0]);
+        }
+        i = marklist_insert(curwin->w_jumplist, sizeof(*curwin->w_jumplist),
+                            curwin->w_jumplistlen, i);
+
+        if (i != -1) {
+          curwin->w_jumplist[i] = fm;
+          if (curwin->w_jumplistlen < JUMPLISTSIZE) {
+            curwin->w_jumplistlen++;
+          }
+          if (curwin->w_jumplistidx >= i && curwin->w_jumplistidx + 1 <= curwin->w_jumplistlen) {
+            curwin->w_jumplistidx++;
+          }
+        } else {
+          shada_free_shada_entry(&cur_entry);
+        }
       }
+
       // Do not free shada entry: its allocated memory was saved above.
       break;
     }
@@ -1178,7 +1159,7 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
       break;
     case kSDItemChange:
     case kSDItemLocalMark: {
-      if (get_old_files && !set_has(cstr_t, &oldfiles_set, cur_entry.data.filemark.fname)) {
+      if (get_old_files && !set_has(path_t, &oldfiles_set, cur_entry.data.filemark.fname)) {
         char *fname = cur_entry.data.filemark.fname;
         if (want_marks) {
           // Do not bother with allocating memory for the string if already
@@ -1186,7 +1167,7 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
           // want_marks is set because this way it may be used for a mark.
           fname = xstrdup(fname);
         }
-        set_put(cstr_t, &oldfiles_set, fname);
+        set_put(path_t, &oldfiles_set, fname);
         tv_list_append_allocated_string(oldfiles_list, fname);
         if (!want_marks) {
           // Avoid free because this string was already used.
@@ -1204,7 +1185,7 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
       }
       const fmark_T fm = (fmark_T) {
         .mark = cur_entry.data.filemark.mark,
-        .fnum = 0,
+        .fnum = buf->b_fnum,
         .timestamp = cur_entry.timestamp,
         .view = INIT_FMARKV,
         .additional_data = cur_entry.additional_data,
@@ -1216,18 +1197,30 @@ static void shada_read(FileDescriptor *const sd_reader, const int flags)
         }
       } else {
         set_put(ptr_t, &cl_bufs, buf);
-#define SDE_TO_FMARK(entry) fm
-#define AFTERFREE(entry) (entry).data.filemark.fname = NULL
-#define DUMMY_IDX_ADJ(i)
-        MERGE_JUMPS(buf->b_changelistlen, buf->b_changelist, fmark_T,
-                    timestamp, mark, cur_entry, true,
-                    free_fmark, SDE_TO_FMARK, DUMMY_IDX_ADJ, AFTERFREE);
-#undef SDE_TO_FMARK
-#undef AFTERFREE
-#undef DUMMY_IDX_ADJ
+        int i;
+        for (i = buf->b_changelistlen; i > 0; i--) {
+          const fmark_T jl_entry = buf->b_changelist[i - 1];
+          if (jl_entry.timestamp <= cur_entry.timestamp) {
+            if (marks_equal(jl_entry.mark, cur_entry.data.filemark.mark)) {
+              i = -1;
+            }
+            break;
+          }
+        }
+        if (i > 0 && buf->b_changelistlen == JUMPLISTSIZE) {
+          free_fmark(buf->b_changelist[0]);
+        }
+        i = marklist_insert(buf->b_changelist, sizeof(*buf->b_changelist), buf->b_changelistlen, i);
+        if (i != -1) {
+          buf->b_changelist[i] = fm;
+          if (buf->b_changelistlen < JUMPLISTSIZE) {
+            buf->b_changelistlen++;
+          }
+        } else {
+          xfree(fm.additional_data);
+        }
       }
-      // Do not free shada entry: except for fname, its allocated memory (i.e.
-      // additional_data attribute contents if non-NULL) was saved above.
+      // only free fname part of shada entry, as additional_data was saved or freed above.
       xfree(cur_entry.data.filemark.fname);
       break;
     }
@@ -1267,7 +1260,7 @@ shada_read_main_cycle_end:
     xfree((char *)key);
   })
   map_destroy(cstr_t, &fname_bufs);
-  set_destroy(cstr_t, &oldfiles_set);
+  set_destroy(path_t, &oldfiles_set);
 }
 
 /// Default shada file location: cached path
@@ -1292,13 +1285,19 @@ static const char *shada_get_default_file(void)
 ///
 /// @param[in]  file  Forced file name or NULL.
 ///
-/// @return An allocated string containing shada file name.
+/// @return  An allocated string containing shada file name,
+///          or NULL if shada file should not be used.
 static char *shada_filename(const char *file)
-  FUNC_ATTR_MALLOC FUNC_ATTR_NONNULL_RET FUNC_ATTR_WARN_UNUSED_RESULT
+  FUNC_ATTR_MALLOC FUNC_ATTR_WARN_UNUSED_RESULT
 {
   if (file == NULL || *file == NUL) {
     if (p_shadafile != NULL && *p_shadafile != NUL) {
-      file = p_shadafile;
+      // Check if writing to ShaDa file was disabled ("-i NONE" or "--clean").
+      if (!strequal(p_shadafile, "NONE")) {
+        file = p_shadafile;
+      } else {
+        return NULL;
+      }
     } else {
       if ((file = find_shada_parameter('n')) == NULL || *file == NUL) {
         file = shada_get_default_file();
@@ -1308,8 +1307,9 @@ static char *shada_filename(const char *file)
       //     because various expansions must have already be done by the shell.
       //     If shell is not performing them then they should be done in main.c
       //     where arguments are parsed, *not here*.
-      expand_env((char *)file, &(NameBuff[0]), MAXPATHL);
+      size_t len = expand_env((char *)file, &(NameBuff[0]), MAXPATHL);
       file = &(NameBuff[0]);
+      return xmemdupz(file, len);
     }
   }
   return xstrdup(file);
@@ -1588,16 +1588,12 @@ shada_pack_entry_error:
 /// @param[in]  entry      Entry written.
 /// @param[in]  max_kbyte  Maximum size of an item in KiB. Zero means no
 ///                        restrictions.
-static inline ShaDaWriteResult shada_pack_pfreed_entry(PackerBuffer *const packer,
-                                                       PossiblyFreedShadaEntry entry,
+static inline ShaDaWriteResult shada_pack_pfreed_entry(PackerBuffer *const packer, ShadaEntry entry,
                                                        const size_t max_kbyte)
   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE
 {
-  ShaDaWriteResult ret = kSDWriteSuccessful;
-  ret = shada_pack_entry(packer, entry.data, max_kbyte);
-  if (entry.can_free_entry) {
-    shada_free_shada_entry(&entry.data);
-  }
+  ShaDaWriteResult ret = shada_pack_entry(packer, entry, max_kbyte);
+  shada_free_shada_entry(&entry);
   return ret;
 }
 
@@ -1615,17 +1611,13 @@ static int compare_file_marks(const void *a, const void *b)
           : ((*a_fms)->greatest_timestamp > (*b_fms)->greatest_timestamp ? -1 : 1));
 }
 
-/// Parse msgpack object that has given length
+/// Check the result of parsing one msgpack object from the ShaDa file.
 ///
-/// @param[in]   sd_reader     Structure containing file reader definition.
-/// @param[in]   length        Object length.
-/// @param[out]  ret_unpacked  Location where read result should be saved. If
-///                            NULL then unpacked data will be freed. Must be
-///                            NULL if `ret_buf` is NULL.
-/// @param[out]  ret_buf       Buffer containing parsed string.
+/// @param[in]  initial_fpos  File position where the object started (for error messages).
+/// @param[in]  status        mpack parser status (MPACK_OK, MPACK_EOF, …).
+/// @param[in]  remaining     Unparsed bytes left over (must be 0 for a well-formed object).
 ///
-/// @return kSDReadStatusNotShaDa, kSDReadStatusReadError or
-///         kSDReadStatusSuccess.
+/// @return kSDReadStatusSuccess, or kSDReadStatusNotShaDa on a parse error.
 static ShaDaReadResult shada_check_status(uintmax_t initial_fpos, int status, size_t remaining)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
@@ -1718,19 +1710,7 @@ static const char *shada_format_entry(const ShadaEntry entry)
     break;
 #undef FORMAT_MARK_ENTRY
   }
-  return ret;
-}
-
-/// Format possibly freed shada entry for debugging purposes
-///
-/// @param[in]  entry  ShaDa entry to format.
-///
-/// @return string representing ShaDa entry in a static buffer.
-static const char *shada_format_pfreed_entry(const PossiblyFreedShadaEntry pfs_entry)
-  FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_UNUSED FUNC_ATTR_NONNULL_RET
-{
-  char *ret = (char *)shada_format_entry(pfs_entry.data);
-  ret[1] = (pfs_entry.can_free_entry ? 'T' : 'F');
+  ret[1] = (entry.can_free_entry ? 'T' : 'F');
   return ret;
 }
 
@@ -1739,7 +1719,7 @@ static const char *shada_format_pfreed_entry(const PossiblyFreedShadaEntry pfs_e
 /// @param[in]      sd_reader   Structure containing file reader definition.
 /// @param[in]      srni_flags  Flags determining what to read.
 /// @param[in]      max_kbyte   Maximum size of one element.
-/// @param[in,out]  ret_wms     Location where results are saved.
+/// @param[in,out]  wms         Location where results are saved.
 /// @param[out]     packer      MessagePack packer for entries which are not
 ///                             merged.
 static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_reader,
@@ -1752,31 +1732,20 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
   ShaDaWriteResult ret = kSDWriteSuccessful;
   ShadaEntry entry;
   ShaDaReadResult srni_ret;
+  bool has_header = false;
 
 #define COMPARE_WITH_ENTRY(wms_entry_, entry) \
   do { \
-    PossiblyFreedShadaEntry *const wms_entry = (wms_entry_); \
-    if (wms_entry->data.type != kSDItemMissing) { \
-      if (wms_entry->data.timestamp >= (entry).timestamp) { \
-        shada_free_shada_entry(&(entry)); \
+    ShadaEntry *const wms_entry = (wms_entry_); \
+    if (wms_entry->type != kSDItemMissing) { \
+      if (wms_entry->timestamp >= (entry).timestamp) { \
+        shada_free_shada_entry(&entry); \
         break; \
       } \
-      if (wms_entry->can_free_entry) { \
-        shada_free_shada_entry(&wms_entry->data); \
-      } \
+      shada_free_shada_entry(wms_entry); \
     } \
-    *wms_entry = pfs_entry; \
+    *wms_entry = entry; \
   } while (0)
-
-#define FREE_POSSIBLY_FREED_SHADA_ENTRY(entry) \
-  do { \
-    if ((entry).can_free_entry) { \
-      shada_free_shada_entry(&(entry).data); \
-    } \
-  } while (0)
-
-#define SDE_TO_PFSDE(entry) \
-  ((PossiblyFreedShadaEntry) { .can_free_entry = true, .data = (entry) })
 
   while ((srni_ret = shada_read_next_item(sd_reader, &entry, srni_flags,
                                           max_kbyte))
@@ -1788,32 +1757,39 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
       // Should be handled by the while condition.
       abort();
     case kSDReadStatusNotShaDa:
-      ret = kSDWriteReadNotShada;
-      FALLTHROUGH;
+      // Damage after a valid header (e.g. truncated by a crash), so we know it is a (partial) ShaDa
+      // file. Keep the entries gathered so far and replace the file. #6875 #11876
+      return has_header ? ret : kSDWriteReadNotShada;
     case kSDReadStatusReadError:
       return ret;
     case kSDReadStatusMalformed:
       continue;
     }
-    const PossiblyFreedShadaEntry pfs_entry = {
-      .can_free_entry = true,
-      .data = entry,
-    };
     switch (entry.type) {
     case kSDItemMissing:
       break;
     case kSDItemHeader:
+      has_header = true;
+      shada_free_shada_entry(&entry);
+      break;
     case kSDItemBufferList:
       abort();
     case kSDItemUnknown:
       ret = shada_pack_entry(packer, entry, 0);
       shada_free_shada_entry(&entry);
       break;
-    case kSDItemSearchPattern:
-      COMPARE_WITH_ENTRY((entry.data.search_pattern.is_substitute_pattern
-                          ? &wms->sub_search_pattern
-                          : &wms->search_pattern), entry);
+    case kSDItemSearchPattern: {
+      const bool is_sub = entry.data.search_pattern.is_substitute_pattern;
+      ShadaEntry *const wms_pat = is_sub ? &wms->sub_search_pattern : &wms->search_pattern;
+      if (wms_pat->type == kSDItemMissing
+          && search_pattern_cleared(is_sub)
+          && get_search_pattern_timestamp(is_sub) >= entry.timestamp) {
+        shada_free_shada_entry(&entry);
+        break;
+      }
+      COMPARE_WITH_ENTRY(wms_pat, entry);
       break;
+    }
     case kSDItemSubString:
       COMPARE_WITH_ENTRY(&wms->replacement, entry);
       break;
@@ -1824,8 +1800,7 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
         break;
       }
       if (wms->hms[entry.data.history_item.histtype].hmll.size != 0) {
-        hms_insert(&wms->hms[entry.data.history_item.histtype], entry, true,
-                   true);
+        hms_insert(&wms->hms[entry.data.history_item.histtype], entry, true);
       } else {
         shada_free_shada_entry(&entry);
       }
@@ -1836,6 +1811,13 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
         ret = shada_pack_entry(packer, entry, 0);
         shada_free_shada_entry(&entry);
         break;
+      }
+      if (wms->registers[idx].type == kSDItemMissing) {
+        const yankreg_T *const reg = op_reg_get(entry.data.reg.name);
+        if (reg != NULL && reg_empty(reg) && reg->timestamp / NS_PER_SEC >= entry.timestamp) {
+          shada_free_shada_entry(&entry);
+          break;
+        }
       }
       COMPARE_WITH_ENTRY(&wms->registers[idx], entry);
       break;
@@ -1852,7 +1834,7 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
         // Completely ignore numbered mark names, make a list sorted by
         // timestamp.
         for (size_t i = ARRAY_SIZE(wms->numbered_marks); i > 0; i--) {
-          ShadaEntry wms_entry = wms->numbered_marks[i - 1].data;
+          ShadaEntry wms_entry = wms->numbered_marks[i - 1];
           if (wms_entry.type != kSDItemGlobalMark) {
             continue;
           }
@@ -1871,7 +1853,7 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
           if (wms_entry.timestamp >= entry.timestamp) {
             processed_mark = true;
             if (i < ARRAY_SIZE(wms->numbered_marks)) {
-              replace_numbered_mark(wms, i, pfs_entry);
+              replace_numbered_mark(wms, i, entry);
             } else {
               shada_free_shada_entry(&entry);
             }
@@ -1879,7 +1861,7 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
           }
         }
         if (!processed_mark) {
-          replace_numbered_mark(wms, 0, pfs_entry);
+          replace_numbered_mark(wms, 0, entry);
         }
       } else {
         const int idx = mark_global_index(entry.data.filemark.name);
@@ -1890,10 +1872,9 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
         }
 
         // Global or numbered mark.
-        PossiblyFreedShadaEntry *mark
-          = idx < 26 ? &wms->global_marks[idx] : &wms->numbered_marks[idx - 26];
+        ShadaEntry *mark = idx < 26 ? &wms->global_marks[idx] : &wms->numbered_marks[idx - 26];
 
-        if (mark->data.type == kSDItemMissing) {
+        if (mark->type == kSDItemMissing) {
           if (namedfm[idx].fmark.timestamp >= entry.timestamp) {
             shada_free_shada_entry(&entry);
             break;
@@ -1910,7 +1891,11 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
       }
       const char *const fname = entry.data.filemark.fname;
       cstr_t *key = NULL;
-      ptr_t *val = pmap_put_ref(cstr_t)(&wms->file_marks, fname, &key, NULL);
+      bool new_item = false;
+      ptr_t *val = pmap_put_ref(cstr_t)(&wms->file_marks, fname, &key, &new_item);
+      if (new_item) {
+        *key = xstrdup(fname);
+      }
       if (*val == NULL) {
         *val = xcalloc(1, sizeof(FileMarks));
       }
@@ -1927,23 +1912,23 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
           filemarks->additional_marks[filemarks->additional_marks_size - 1] =
             entry;
         } else {
-          PossiblyFreedShadaEntry *const wms_entry = &filemarks->marks[idx];
+          ShadaEntry *const wms_entry = &filemarks->marks[idx];
           bool set_wms = true;
-          if (wms_entry->data.type != kSDItemMissing) {
-            if (wms_entry->data.timestamp >= entry.timestamp) {
+          if (wms_entry->type != kSDItemMissing) {
+            if (wms_entry->timestamp >= entry.timestamp) {
               shada_free_shada_entry(&entry);
               break;
             }
             if (wms_entry->can_free_entry) {
-              if (*key == wms_entry->data.data.filemark.fname) {
+              if (*key == wms_entry->data.filemark.fname) {
                 *key = entry.data.filemark.fname;
               }
-              shada_free_shada_entry(&wms_entry->data);
+              shada_free_shada_entry(wms_entry);
             }
           } else {
             FOR_ALL_BUFFERS(buf) {
               if (buf->b_ffname != NULL
-                  && path_fnamecmp(entry.data.filemark.fname, buf->b_ffname) == 0) {
+                  && path_equal(entry.data.filemark.fname, buf->b_ffname, kPathCmpLiteral)) {
                 fmark_T fm;
                 mark_get(buf, curwin, &fm, kMarkBufLocal, (int)entry.data.filemark.name);
                 if (fm.timestamp >= entry.timestamp) {
@@ -1955,31 +1940,61 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
             }
           }
           if (set_wms) {
-            *wms_entry = pfs_entry;
+            *wms_entry = entry;
           }
         }
       } else {
-#define AFTERFREE_DUMMY(entry)
-#define DUMMY_IDX_ADJ(i)
-        MERGE_JUMPS(filemarks->changes_size, filemarks->changes,
-                    PossiblyFreedShadaEntry, data.timestamp,
-                    data.data.filemark.mark, entry, true,
-                    FREE_POSSIBLY_FREED_SHADA_ENTRY, SDE_TO_PFSDE,
-                    DUMMY_IDX_ADJ, AFTERFREE_DUMMY);
+        int i;
+        for (i = (int)filemarks->changes_size; i > 0; i--) {
+          const ShadaEntry jl_entry = filemarks->changes[i - 1];
+          if (jl_entry.timestamp <= (entry).timestamp) {
+            if (marks_equal(jl_entry.data.filemark.mark, entry.data.filemark.mark)) {
+              i = -1;
+            }
+            break;
+          }
+        }
+        if (i > 0 && filemarks->changes_size == JUMPLISTSIZE) {
+          shada_free_shada_entry(&filemarks->changes[0]);
+        }
+        i = marklist_insert(filemarks->changes, sizeof(*filemarks->changes),
+                            (int)filemarks->changes_size, i);
+        if (i != -1) {
+          filemarks->changes[i] = entry;
+          if (filemarks->changes_size < JUMPLISTSIZE) {
+            filemarks->changes_size++;
+          }
+        } else {
+          shada_free_shada_entry(&(entry));
+        }
       }
       break;
     }
     case kSDItemJump:
-      MERGE_JUMPS(wms->jumps_size, wms->jumps, PossiblyFreedShadaEntry,
-                  data.timestamp, data.data.filemark.mark, entry,
-                  strcmp(jl_entry.data.data.filemark.fname,
-                         entry.data.filemark.fname) == 0,
-                  FREE_POSSIBLY_FREED_SHADA_ENTRY, SDE_TO_PFSDE,
-                  DUMMY_IDX_ADJ, AFTERFREE_DUMMY);
-#undef FREE_POSSIBLY_FREED_SHADA_ENTRY
-#undef SDE_TO_PFSDE
-#undef DUMMY_IDX_ADJ
-#undef AFTERFREE_DUMMY
+      ;
+      int i;
+      for (i = (int)wms->jumps_size; i > 0; i--) {
+        const ShadaEntry jl_entry = wms->jumps[i - 1];
+        if (jl_entry.timestamp <= entry.timestamp) {
+          if (marks_equal(jl_entry.data.filemark.mark, entry.data.filemark.mark)
+              && strcmp(jl_entry.data.filemark.fname, entry.data.filemark.fname) == 0) {
+            i = -1;
+          }
+          break;
+        }
+      }
+      if (i > 0 && wms->jumps_size == JUMPLISTSIZE) {
+        shada_free_shada_entry(&wms->jumps[0]);
+      }
+      i = marklist_insert(wms->jumps, sizeof(*wms->jumps), (int)wms->jumps_size, i);
+      if (i != -1) {
+        wms->jumps[i] = entry;
+        if (wms->jumps_size < JUMPLISTSIZE) {
+          wms->jumps_size++;
+        }
+      } else {
+        shada_free_shada_entry(&entry);
+      }
       break;
     }
   }
@@ -1996,8 +2011,8 @@ static inline ShaDaWriteResult shada_read_when_writing(FileDescriptor *const sd_
 static inline bool ignore_buf(const buf_T *const buf, Set(ptr_t) *const removable_bufs)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_ALWAYS_INLINE
 {
-  return (buf->b_ffname == NULL || !buf->b_p_bl || bt_quickfix(buf) \
-          || bt_terminal(buf) || set_has(ptr_t, removable_bufs, (ptr_t)buf));
+  return (buf == NULL || buf->b_ffname == NULL || (!buf->b_p_bl && buf->b_p_initialized)
+          || bt_quickfix(buf) || bt_terminal(buf) || set_has(ptr_t, removable_bufs, (ptr_t)buf));
 }
 
 /// Get list of buffers to write to the shada file
@@ -2011,7 +2026,7 @@ static inline ShadaEntry shada_get_buflist(Set(ptr_t) *const removable_bufs)
   int max_bufs = get_shada_parameter('%');
   size_t buf_count = 0;
   FOR_ALL_BUFFERS(buf) {
-    if (!ignore_buf(buf, removable_bufs)
+    if (!ignore_buf(buf, removable_bufs) && buf->b_p_bl
         && (max_bufs < 0 || buf_count < (size_t)max_bufs)) {
       buf_count++;
     }
@@ -2030,7 +2045,7 @@ static inline ShadaEntry shada_get_buflist(Set(ptr_t) *const removable_bufs)
   };
   size_t i = 0;
   FOR_ALL_BUFFERS(buf) {
-    if (ignore_buf(buf, removable_bufs)) {
+    if (ignore_buf(buf, removable_bufs) || !buf->b_p_bl) {
       continue;
     }
     if (i >= buf_count) {
@@ -2047,7 +2062,7 @@ static inline ShadaEntry shada_get_buflist(Set(ptr_t) *const removable_bufs)
   return buflist_entry;
 }
 
-/// Save search pattern to PossiblyFreedShadaEntry
+/// Save search pattern to ShadaEntry
 ///
 /// @param[out]  ret_pse  Location where result will be saved.
 /// @param[in]  get_pattern  Function used to get pattern.
@@ -2059,7 +2074,7 @@ static inline ShadaEntry shada_get_buflist(Set(ptr_t) *const removable_bufs)
 /// @param[in]  search_highlighted  True if search pattern was highlighted by
 ///                                 &hlsearch and this information should be
 ///                                 saved.
-static inline void add_search_pattern(PossiblyFreedShadaEntry *const ret_pse,
+static inline void add_search_pattern(ShadaEntry *const ret_pse,
                                       const SearchPatternGetter get_pattern,
                                       const bool is_substitute_pattern, const bool search_last_used,
                                       const bool search_highlighted)
@@ -2069,35 +2084,33 @@ static inline void add_search_pattern(PossiblyFreedShadaEntry *const ret_pse,
   SearchPattern pat;
   get_pattern(&pat);
   if (pat.pat != NULL) {
-    *ret_pse = (PossiblyFreedShadaEntry) {
+    *ret_pse = (ShadaEntry) {
       .can_free_entry = false,
+      .type = kSDItemSearchPattern,
+      .timestamp = pat.timestamp,
       .data = {
-        .type = kSDItemSearchPattern,
-        .timestamp = pat.timestamp,
-        .data = {
-          .search_pattern = {
-            .magic = pat.magic,
-            .smartcase = !pat.no_scs,
-            .has_line_offset = (is_substitute_pattern
-                                ? defaults.data.search_pattern.has_line_offset
-                                : pat.off.line),
-            .place_cursor_at_end = (
-                                    is_substitute_pattern
-                                    ? defaults.data.search_pattern.place_cursor_at_end
-                                    : pat.off.end),
-            .offset = (is_substitute_pattern
-                       ? defaults.data.search_pattern.offset
-                       : pat.off.off),
-            .is_last_used = (is_substitute_pattern ^ search_last_used),
-            .is_substitute_pattern = is_substitute_pattern,
-            .highlighted = ((is_substitute_pattern ^ search_last_used)
-                            && search_highlighted),
-            .pat = cstr_as_string(pat.pat),
-            .search_backward = (!is_substitute_pattern && pat.off.dir == '?'),
-          }
-        },
-        .additional_data = pat.additional_data,
-      }
+        .search_pattern = {
+          .magic = pat.magic,
+          .smartcase = !pat.no_scs,
+          .has_line_offset = (is_substitute_pattern
+                              ? defaults.data.search_pattern.has_line_offset
+                              : pat.off.line),
+          .place_cursor_at_end = (
+                                  is_substitute_pattern
+                                  ? defaults.data.search_pattern.place_cursor_at_end
+                                  : pat.off.end),
+          .offset = (is_substitute_pattern
+                     ? defaults.data.search_pattern.offset
+                     : pat.off.off),
+          .is_last_used = (is_substitute_pattern ^ search_last_used),
+          .is_substitute_pattern = is_substitute_pattern,
+          .highlighted = ((is_substitute_pattern ^ search_last_used)
+                          && search_highlighted),
+          .pat = cstr_as_string(pat.pat),
+          .search_backward = (!is_substitute_pattern && pat.off.dir == '?'),
+        }
+      },
+      .additional_data = pat.additional_data,
     };
   }
 }
@@ -2106,7 +2119,9 @@ static inline void add_search_pattern(PossiblyFreedShadaEntry *const ret_pse,
 ///
 /// @param[in]  wms  The WriteMergerState used when writing.
 /// @param[in]  max_reg_lines  The maximum number of register lines.
-static inline void shada_initialize_registers(WriteMergerState *const wms, int max_reg_lines)
+/// @param scale_ts  Downscale the timestamp to seconds (shada legacy).
+static inline void shada_initialize_registers(WriteMergerState *const wms, int max_reg_lines,
+                                              bool scale_ts)
   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE
 {
   const void *reg_iter = NULL;
@@ -2122,23 +2137,21 @@ static inline void shada_initialize_registers(WriteMergerState *const wms, int m
     if (limit_reg_lines && reg.y_size > (size_t)max_reg_lines) {
       continue;
     }
-    wms->registers[op_reg_index(name)] = (PossiblyFreedShadaEntry) {
+    wms->registers[op_reg_index(name)] = (ShadaEntry) {
       .can_free_entry = false,
+      .type = kSDItemRegister,
+      .timestamp = scale_ts ? reg.timestamp / NS_PER_SEC : reg.timestamp,
       .data = {
-        .type = kSDItemRegister,
-        .timestamp = reg.timestamp,
-        .data = {
-          .reg = {
-            .contents = reg.y_array,
-            .contents_size = reg.y_size,
-            .type = reg.y_type,
-            .width = (size_t)(reg.y_type == kMTBlockWise ? reg.y_width : 0),
-            .name = name,
-            .is_unnamed = is_unnamed,
-          }
-        },
-        .additional_data = reg.additional_data,
-      }
+        .reg = {
+          .contents = reg.y_array,
+          .contents_size = reg.y_size,
+          .type = reg.y_type,
+          .width = (size_t)(reg.y_type == kMTBlockWise ? reg.y_width : 0),
+          .name = name,
+          .is_unnamed = is_unnamed,
+        }
+      },
+      .additional_data = reg.additional_data,
     };
   } while (reg_iter != NULL);
 }
@@ -2152,22 +2165,20 @@ static inline void shada_initialize_registers(WriteMergerState *const wms, int m
 /// @param[in]  idx  Index at which new mark should be placed.
 /// @param[in]  entry  New mark.
 static inline void replace_numbered_mark(WriteMergerState *const wms, const size_t idx,
-                                         const PossiblyFreedShadaEntry entry)
+                                         const ShadaEntry entry)
   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE
 {
-  if (ARRAY_LAST_ENTRY(wms->numbered_marks).can_free_entry) {
-    shada_free_shada_entry(&ARRAY_LAST_ENTRY(wms->numbered_marks).data);
-  }
+  shada_free_shada_entry(&ARRAY_LAST_ENTRY(wms->numbered_marks));
   for (size_t i = idx; i < ARRAY_SIZE(wms->numbered_marks) - 1; i++) {
-    if (wms->numbered_marks[i].data.type == kSDItemGlobalMark) {
-      wms->numbered_marks[i].data.data.filemark.name = (char)('0' + (int)i + 1);
+    if (wms->numbered_marks[i].type == kSDItemGlobalMark) {
+      wms->numbered_marks[i].data.filemark.name = (char)('0' + (int)i + 1);
     }
   }
   memmove(wms->numbered_marks + idx + 1, wms->numbered_marks + idx,
           sizeof(wms->numbered_marks[0])
           * (ARRAY_SIZE(wms->numbered_marks) - 1 - idx));
   wms->numbered_marks[idx] = entry;
-  wms->numbered_marks[idx].data.data.filemark.name = (char)('0' + (int)idx);
+  wms->numbered_marks[idx].data.filemark.name = (char)('0' + (int)idx);
 }
 
 /// Find buffers ignored due to their location.
@@ -2274,7 +2285,8 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
     }
   }
 
-  const unsigned srni_flags = (unsigned)(kSDReadUndisableableData
+  const unsigned srni_flags = (unsigned)(kSDReadHeader
+                                         | kSDReadUndisableableData
                                          | kSDReadUnknown
                                          | (dump_history ? kSDReadHistory : 0)
                                          | (dump_registers ? kSDReadRegisters : 0)
@@ -2352,7 +2364,7 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
         continue;
       case VAR_DICT: {
         dict_T *di = vartv.vval.v_dict;
-        int copyID = get_copyID();
+        int64_t copyID = get_copyID();
         if (!set_ref_in_ht(&di->dv_hashtab, copyID, NULL)
             && copyID == di->dv_copyID) {
           tv_clear(&vartv);
@@ -2362,7 +2374,7 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
       }
       case VAR_LIST: {
         list_T *l = vartv.vval.v_list;
-        int copyID = get_copyID();
+        int64_t copyID = get_copyID();
         if (!set_ref_in_list_items(l, copyID, NULL)
             && copyID == l->lv_copyID) {
           tv_clear(&vartv);
@@ -2400,28 +2412,30 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
     } while (var_iter != NULL);
   }
 
-  // Initialize jump list
-  wms->jumps_size = shada_init_jumps(wms->jumps, &removable_bufs);
+  if (num_marked_files > 0) {  // Skip if '0 in 'shada'
+    // Initialize jump list
+    wms->jumps_size = shada_init_jumps(wms->jumps, &removable_bufs);
+  }
 
-  const bool search_highlighted = !(no_hlsearch
-                                    || find_shada_parameter('h') != NULL);
-  const bool search_last_used = search_was_last_used();
+  if (dump_one_history[HIST_SEARCH] > 0) {  // Skip if /0 in 'shada'
+    const bool search_highlighted = !(Search.no_hlsearch
+                                      || find_shada_parameter('h') != NULL);
+    const bool search_last_used = search_was_last_used();
 
-  // Initialize search pattern
-  add_search_pattern(&wms->search_pattern, &get_search_pattern, false,
-                     search_last_used, search_highlighted);
+    // Initialize search pattern
+    add_search_pattern(&wms->search_pattern, &get_search_pattern, false,
+                       search_last_used, search_highlighted);
 
-  // Initialize substitute search pattern
-  add_search_pattern(&wms->sub_search_pattern, &get_substitute_pattern, true,
-                     search_last_used, search_highlighted);
+    // Initialize substitute search pattern
+    add_search_pattern(&wms->sub_search_pattern, &get_substitute_pattern, true,
+                       search_last_used, search_highlighted);
 
-  // Initialize substitute replacement string
-  {
+    // Initialize substitute replacement string
     SubReplacementString sub;
     sub_get_replacement(&sub);
-    wms->replacement = (PossiblyFreedShadaEntry) {
-      .can_free_entry = false,
-      .data = {
+    if (sub.sub != NULL) {  // Don't store empty replacement string
+      wms->replacement = (ShadaEntry) {
+        .can_free_entry = false,
         .type = kSDItemSubString,
         .timestamp = sub.timestamp,
         .data = {
@@ -2430,8 +2444,8 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
           }
         },
         .additional_data = sub.additional_data,
-      }
-    };
+      };
+    }
   }
 
   // Initialize global marks
@@ -2460,43 +2474,46 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
         }
         fname = buf->b_ffname;
       }
-      const PossiblyFreedShadaEntry pf_entry = {
+      const ShadaEntry entry = {
         .can_free_entry = false,
+        .type = kSDItemGlobalMark,
+        .timestamp = fm.fmark.timestamp,
         .data = {
-          .type = kSDItemGlobalMark,
-          .timestamp = fm.fmark.timestamp,
-          .data = {
-            .filemark = {
-              .mark = fm.fmark.mark,
-              .name = name,
-              .fname = (char *)fname,
-            }
-          },
-          .additional_data = fm.fmark.additional_data,
+          .filemark = {
+            .mark = fm.fmark.mark,
+            .name = name,
+            .fname = (char *)fname,
+          }
         },
+        .additional_data = fm.fmark.additional_data,
       };
       if (ascii_isdigit(name)) {
-        replace_numbered_mark(wms, digit_mark_idx++, pf_entry);
+        replace_numbered_mark(wms, digit_mark_idx++, entry);
       } else {
-        wms->global_marks[mark_global_index(name)] = pf_entry;
+        wms->global_marks[mark_global_index(name)] = entry;
       }
     } while (global_mark_iter != NULL);
   }
 
   // Initialize registers
   if (dump_registers) {
-    shada_initialize_registers(wms, max_reg_lines);
+    shada_initialize_registers(wms, max_reg_lines, true);
   }
 
   // Initialize buffers
   if (num_marked_files > 0) {
     FOR_ALL_BUFFERS(buf) {
-      if (buf->b_ffname == NULL || set_has(ptr_t, &removable_bufs, buf)) {
+      if (ignore_buf(buf, &removable_bufs)) {
         continue;
       }
       const void *local_marks_iter = NULL;
       const char *const fname = buf->b_ffname;
-      ptr_t *val = pmap_put_ref(cstr_t)(&wms->file_marks, fname, NULL, NULL);
+      cstr_t *map_key = NULL;
+      bool new_item = false;
+      ptr_t *val = pmap_put_ref(cstr_t)(&wms->file_marks, fname, &map_key, &new_item);
+      if (new_item) {
+        *map_key = xstrdup(fname);
+      }
       if (*val == NULL) {
         *val = xcalloc(1, sizeof(FileMarks));
       }
@@ -2508,20 +2525,18 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
         if (name == NUL) {
           break;
         }
-        filemarks->marks[mark_local_index(name)] = (PossiblyFreedShadaEntry) {
+        filemarks->marks[mark_local_index(name)] = (ShadaEntry) {
           .can_free_entry = false,
+          .type = kSDItemLocalMark,
+          .timestamp = fm.timestamp,
           .data = {
-            .type = kSDItemLocalMark,
-            .timestamp = fm.timestamp,
-            .data = {
-              .filemark = {
-                .mark = fm.mark,
-                .name = name,
-                .fname = (char *)fname,
-              }
-            },
-            .additional_data = fm.additional_data,
-          }
+            .filemark = {
+              .mark = fm.mark,
+              .name = name,
+              .fname = (char *)fname,
+            }
+          },
+          .additional_data = fm.additional_data,
         };
         if (fm.timestamp > filemarks->greatest_timestamp) {
           filemarks->greatest_timestamp = fm.timestamp;
@@ -2529,19 +2544,17 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
       } while (local_marks_iter != NULL);
       for (int i = 0; i < buf->b_changelistlen; i++) {
         const fmark_T fm = buf->b_changelist[i];
-        filemarks->changes[i] = (PossiblyFreedShadaEntry) {
+        filemarks->changes[i] = (ShadaEntry) {
           .can_free_entry = false,
+          .type = kSDItemChange,
+          .timestamp = fm.timestamp,
           .data = {
-            .type = kSDItemChange,
-            .timestamp = fm.timestamp,
-            .data = {
-              .filemark = {
-                .mark = fm.mark,
-                .fname = (char *)fname,
-              }
-            },
-            .additional_data = fm.additional_data,
-          }
+            .filemark = {
+              .mark = fm.mark,
+              .fname = (char *)fname,
+            }
+          },
+          .additional_data = fm.additional_data,
         };
         if (fm.timestamp > filemarks->greatest_timestamp) {
           filemarks->greatest_timestamp = fm.timestamp;
@@ -2559,23 +2572,21 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
     }
   }
 
-  // Update numbered marks: '0' should be replaced with the current position,
-  // '9' should be removed and all other marks shifted.
-  if (!ignore_buf(curbuf, &removable_bufs) && curwin->w_cursor.lnum != 0) {
-    replace_numbered_mark(wms, 0, (PossiblyFreedShadaEntry) {
+  // Update numbered marks: replace '0 mark with the current position,
+  // remove '9 and shift all other marks. Skip if f0 in 'shada'.
+  if (dump_global_marks && !ignore_buf(curbuf, &removable_bufs) && curwin->w_cursor.lnum != 0) {
+    replace_numbered_mark(wms, 0, (ShadaEntry) {
       .can_free_entry = false,
+      .type = kSDItemGlobalMark,
+      .timestamp = os_time(),
       .data = {
-        .type = kSDItemGlobalMark,
-        .timestamp = os_time(),
-        .data = {
-          .filemark = {
-            .mark = curwin->w_cursor,
-            .name = '0',
-            .fname = curbuf->b_ffname,
-          }
-        },
-        .additional_data = NULL,
+        .filemark = {
+          .mark = curwin->w_cursor,
+          .name = '0',
+          .fname = curbuf->b_ffname,
+        }
       },
+      .additional_data = NULL,
     });
   }
 
@@ -2583,7 +2594,7 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
 #define PACK_WMS_ARRAY(wms_array) \
   do { \
     for (size_t i_ = 0; i_ < ARRAY_SIZE(wms_array); i_++) { \
-      if ((wms_array)[i_].data.type != kSDItemMissing) { \
+      if ((wms_array)[i_].type != kSDItemMissing) { \
         if (shada_pack_pfreed_entry(&packer, (wms_array)[i_], max_kbyte) \
             == kSDWriteFailed) { \
           ret = kSDWriteFailed; \
@@ -2604,7 +2615,7 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
   }
 #define PACK_WMS_ENTRY(wms_entry) \
   do { \
-    if ((wms_entry).data.type != kSDItemMissing) { \
+    if ((wms_entry).type != kSDItemMissing) { \
       if (shada_pack_pfreed_entry(&packer, wms_entry, max_kbyte) \
           == kSDWriteFailed) { \
         ret = kSDWriteFailed; \
@@ -2656,10 +2667,7 @@ static ShaDaWriteResult shada_write(FileDescriptor *const sd_writer,
       if (dump_one_history[i]) {
         hms_insert_whole_neovim_history(&wms->hms[i]);
         HMS_ITER(&wms->hms[i], cur_entry, {
-          if (shada_pack_pfreed_entry(&packer, (PossiblyFreedShadaEntry) {
-            .data = cur_entry->data,
-            .can_free_entry = cur_entry->can_free_entry,
-          }, max_kbyte) == kSDWriteFailed) {
+          if (shada_pack_pfreed_entry(&packer, cur_entry->data, max_kbyte) == kSDWriteFailed) {
             ret = kSDWriteFailed;
             break;
           }
@@ -2677,12 +2685,17 @@ shada_write_exit:
       hms_dealloc(&wms->hms[i]);
     }
   }
-  map_foreach_value(&wms->file_marks, val, {
+  const char *stored_key = NULL;
+  map_foreach(&wms->file_marks, stored_key, val, {
+    xfree((char *)stored_key);
     xfree(val);
   })
   map_destroy(cstr_t, &wms->file_marks);
   set_destroy(ptr_t, &removable_bufs);
   packer.packer_flush(&packer);
+  if (packer.anyint != 0) {
+    ret = kSDWriteFailed;
+  }
   set_destroy(cstr_t, &wms->dumped_variables);
   xfree(wms);
   return ret;
@@ -2690,115 +2703,98 @@ shada_write_exit:
 
 #undef PACK_KEY
 
+/// Creates the first available `{fname}.tmp.a…z` file. If all exist (old failed writes), deletes
+/// the oldest and reuses its name.
+///
+/// @param[out]  sd_writer  Opened file.
+/// @param[in]  perm  Permissions of the new file.
+///
+/// @return Name of the opened file, or NULL on error.
+static char *shada_open_tmp(const char *const fname, FileDescriptor *const sd_writer,
+                            const int perm)
+  FUNC_ATTR_NONNULL_ALL FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  char *const tempname = modname(fname, ".tmp.a", false);
+  if (tempname == NULL) {
+    return NULL;
+  }
+  const int flags = kFileCreateOnly|kFileNoSymlink;
+  char *const letter = tempname + strlen(tempname) - 1;
+  char oldest = NUL;
+  int64_t oldest_mtime = 0;
+  for (int c = 'a'; c <= 'z'; c++) {
+    *letter = (char)c;
+    const int error = file_open(sd_writer, tempname, flags, perm);
+    if (error == 0) {
+      return tempname;
+    } else if (error != UV_EEXIST && error != UV_ELOOP) {
+      semsg(_(SERR "System error while opening temporary ShaDa file %s for writing: %s"),
+            tempname, os_strerror(error));
+      xfree(tempname);
+      return NULL;
+    }
+    FileInfo info;
+    if (os_fileinfo_link(tempname, &info)
+        && (oldest == NUL || info.stat.st_mtim.tv_sec < oldest_mtime)) {
+      oldest = (char)c;
+      oldest_mtime = info.stat.st_mtim.tv_sec;
+    }
+  }
+  if (oldest != NUL) {
+    *letter = oldest;
+    if (os_remove(tempname) == 0 && file_open(sd_writer, tempname, flags, perm) == 0) {
+      return tempname;
+    }
+  }
+  semsg(_("E138: All %s.tmp.X files exist, cannot write ShaDa file!"), fname);
+  xfree(tempname);
+  return NULL;
+}
+
 /// Write ShaDa file to a given location
 ///
-/// @param[in]  fname    File to write to. If it is NULL or empty then default
+/// @param[in]  file     File to write to. If it is NULL or empty then default
 ///                      location is used.
 /// @param[in]  nomerge  If true then old file is ignored.
 ///
 /// @return OK if writing was successful, FAIL otherwise.
 int shada_write_file(const char *const file, bool nomerge)
 {
-  if (shada_disabled()) {
+  char *const fname = shada_filename(file);
+  if (fname == NULL) {
     return FAIL;
   }
 
-  char *const fname = shada_filename(file);
-  char *tempname = NULL;
   FileDescriptor sd_writer;
   FileDescriptor sd_reader;
-  bool did_open_writer = false;
   bool did_open_reader = false;
 
   if (!nomerge) {
-    int error;
-    if ((error = file_open(&sd_reader, fname, kFileReadOnly, 0)) != 0) {
-      if (error != UV_ENOENT) {
-        semsg(_(SERR "System error while opening ShaDa file %s for reading "
-                "to merge before writing it: %s"),
-              fname, os_strerror(error));
-        // Try writing the file even if opening it emerged any issues besides
-        // file not existing: maybe writing will succeed nevertheless.
-      }
-      nomerge = true;
-      goto shada_write_file_nomerge;
-    } else {
+    const int error = file_open(&sd_reader, fname, kFileReadOnly, 0);
+    if (error == 0) {
       did_open_reader = true;
-    }
-    tempname = modname(fname, ".tmp.a", false);
-    if (tempname == NULL) {
-      nomerge = true;
-      goto shada_write_file_nomerge;
-    }
-
-    // Save permissions from the original file, with modifications:
-    int perm = (int)os_getperm(fname);
-    perm = (perm >= 0) ? ((perm & 0777) | 0600) : 0600;
-    //                 ^3         ^1       ^2      ^2,3
-    // 1: Strip SUID bit if any.
-    // 2: Make sure that user can always read and write the result.
-    // 3: If somebody happened to delete the file after it was opened for
-    //    reading use u=rw permissions.
-shada_write_file_open: {}
-    error = file_open(&sd_writer, tempname, kFileCreateOnly|kFileNoSymlink, perm);
-    if (error) {
-      if (error == UV_EEXIST || error == UV_ELOOP) {
-        // File already exists, try another name
-        char *const wp = tempname + strlen(tempname) - 1;
-        if (*wp == 'z') {
-          // Tried names from .tmp.a to .tmp.z, all failed. Something must be
-          // wrong then.
-          semsg(_("E138: All %s.tmp.X files exist, cannot write ShaDa file!"),
-                fname);
-          xfree(fname);
-          xfree(tempname);
-          if (did_open_reader) {
-            close_file(&sd_reader);
-          }
-          return FAIL;
-        }
-        (*wp)++;
-        goto shada_write_file_open;
-      } else {
-        semsg(_(SERR "System error while opening temporary ShaDa file %s "
-                "for writing: %s"), tempname, os_strerror(error));
-      }
-    } else {
-      did_open_writer = true;
-    }
-  }
-  if (nomerge) {
-shada_write_file_nomerge: {}
-    char *const tail = path_tail_with_sep(fname);
-    if (tail != fname) {
-      const char tail_save = *tail;
-      *tail = NUL;
-      if (!os_isdir(fname)) {
-        int ret;
-        char *failed_dir;
-        if ((ret = os_mkdir_recurse(fname, 0700, &failed_dir, NULL)) != 0) {
-          semsg(_(SERR "Failed to create directory %s "
-                  "for writing ShaDa file: %s"),
-                failed_dir, os_strerror(ret));
-          xfree(fname);
-          xfree(failed_dir);
-          return FAIL;
-        }
-      }
-      *tail = tail_save;
-    }
-    int error = file_open(&sd_writer, fname, kFileCreate|kFileTruncate, 0600);
-    if (error) {
-      semsg(_(SERR "System error while opening ShaDa file %s for writing: %s"),
+    } else if (error != UV_ENOENT) {
+      semsg(_(SERR "System error while opening ShaDa file %s for reading "
+              "to merge before writing it: %s"),
             fname, os_strerror(error));
-    } else {
-      did_open_writer = true;
+      // Try writing the file even if opening it emerged any issues besides
+      // file not existing: maybe writing will succeed nevertheless.
     }
   }
 
-  if (!did_open_writer) {
+  // Save permissions from the original file, with modifications:
+  int perm = (int)os_getperm(fname);
+  perm = (perm >= 0) ? ((perm & 0777) | 0600) : 0600;
+  //                 ^3         ^1       ^2      ^2,3
+  // 1: Strip SUID bit if any.
+  // 2: Make sure that user can always read and write the result.
+  // 3: If the file does not exist use u=rw permissions.
+  char *tempname = NULL;
+  if (os_file_mkdir(fname, 0700) == 0) {
+    tempname = shada_open_tmp(fname, &sd_writer, perm);
+  }
+  if (tempname == NULL) {
     xfree(fname);
-    xfree(tempname);
     if (did_open_reader) {
       close_file(&sd_reader);
     }
@@ -2811,17 +2807,16 @@ shada_write_file_nomerge: {}
     verbose_leave();
   }
 
-  const ShaDaWriteResult sw_ret = shada_write(&sd_writer, (nomerge ? NULL : &sd_reader));
+  const ShaDaWriteResult sw_ret = shada_write(&sd_writer, did_open_reader ? &sd_reader : NULL);
   assert(sw_ret != kSDWriteIgnError);
-  if (!nomerge) {
-    if (did_open_reader) {
-      close_file(&sd_reader);
-    }
-    bool did_remove = false;
-    if (sw_ret == kSDWriteSuccessful) {
-      FileInfo old_info;
-      if (!os_fileinfo(fname, &old_info)
-          || S_ISDIR(old_info.stat.st_mode)
+  if (did_open_reader) {
+    close_file(&sd_reader);
+  }
+  bool did_remove = false;
+  if (sw_ret == kSDWriteSuccessful) {
+    FileInfo old_info;
+    if (os_fileinfo(fname, &old_info)) {
+      if (S_ISDIR(old_info.stat.st_mode)
 #ifdef UNIX
           // For Unix we check the owner of the file.  It's not very nice
           // to overwrite a user's viminfo file after a "su root", with a
@@ -2853,29 +2848,33 @@ shada_write_file_nomerge: {}
         }
       }
 #endif
-      if (vim_rename(tempname, fname) == -1) {
-        semsg(_(RNERR "Can't rename ShaDa file from %s to %s!"),
-              tempname, fname);
-      } else {
-        did_remove = true;
-        os_remove(tempname);
-      }
-    } else {
-      if (sw_ret == kSDWriteReadNotShada) {
-        semsg(_(RNERR "Did not rename %s because %s "
-                "does not look like a ShaDa file"), tempname, fname);
-      } else {
-        semsg(_(RNERR "Did not rename %s to %s because there were errors "
-                "during writing it"), tempname, fname);
-      }
     }
-    if (!did_remove) {
-shada_write_file_did_not_remove:
-      semsg(_(RNERR "Do not forget to remove %s or rename it manually to %s."),
+    // Flush (+fsync) before rename, so a crash cannot partially replace the old file.
+    if (close_file(&sd_writer) != 0) {
+      goto shada_write_file_did_not_remove;
+    }
+    if (vim_rename(tempname, fname) == -1) {
+      semsg(_(RNERR "Can't rename ShaDa file from %s to %s!"),
             tempname, fname);
+    } else {
+      did_remove = true;
+      os_remove(tempname);
     }
-    xfree(tempname);
+  } else {
+    if (sw_ret == kSDWriteReadNotShada) {
+      semsg(_(RNERR "Did not rename %s because %s "
+              "does not look like a ShaDa file"), tempname, fname);
+    } else {
+      semsg(_(RNERR "Did not rename %s to %s because there were errors "
+              "during writing it"), tempname, fname);
+    }
   }
+  if (!did_remove) {
+shada_write_file_did_not_remove:
+    semsg(_(RNERR "Do not forget to remove %s or rename it manually to %s."),
+          tempname, fname);
+  }
+  xfree(tempname);
   close_file(&sd_writer);
 
   xfree(fname);
@@ -2908,7 +2907,7 @@ int shada_read_everything(const char *const fname, const bool forceit, const boo
 
 static void shada_free_shada_entry(ShadaEntry *const entry)
 {
-  if (entry == NULL) {
+  if (entry == NULL || !entry->can_free_entry) {
     return;
   }
   switch (entry->type) {
@@ -2957,7 +2956,7 @@ static void shada_free_shada_entry(ShadaEntry *const entry)
 }
 
 #ifndef HAVE_BE64TOH
-static inline uint64_t be64toh(uint64_t big_endian_64_bits)
+static inline uint64_t vim_be64toh(uint64_t big_endian_64_bits)
 {
 # ifdef ORDER_BIG_ENDIAN
   return big_endian_64_bits;
@@ -2973,6 +2972,7 @@ static inline uint64_t be64toh(uint64_t big_endian_64_bits)
   return ret;
 # endif
 }
+# define be64toh vim_be64toh
 #endif
 
 /// Read given number of bytes into given buffer, display error if needed
@@ -3149,6 +3149,7 @@ shada_read_next_item_start:
 
   const size_t length = (size_t)length_u64;
   entry->timestamp = (Timestamp)timestamp_u64;
+  entry->can_free_entry = true;  // all allocations are owned by the entry
 
   if (type_u64 == 0) {
     // kSDItemUnknown cannot possibly pass that far because it is -1 and that
@@ -3235,9 +3236,11 @@ shada_read_next_item_start:
   entry->data = sd_default_values[type_u64].data;
   switch ((ShadaEntryType)type_u64) {
   case kSDItemHeader:
-    // TODO(bfredl): header is written to file and provides useful debugging
-    // info. It is never read by nvim (earlier we parsed it back to a
-    // Dict, but that value was never used)
+    // Check that header is well-formed. shada_read_when_writing() uses it to detect "damaged ShaDa"
+    // vs "non-ShaDa" file.
+    if (unpack_skip(&read_ptr, &read_size) != MPACK_OK) {
+      goto shada_read_next_item_error;
+    }
     break;
   case kSDItemSearchPattern: {
     Dict(_shada_search_pat) *it = &entry->data.search_pattern;
@@ -3283,6 +3286,7 @@ shada_read_next_item_start:
     }
     if (HAS_KEY(&it, _shada_mark, f)) {
       entry->data.filemark.fname = xmemdupz(it.f.data, it.f.size);
+      TO_SLASH(entry->data.filemark.fname);
     }
 
     if (entry->data.filemark.fname == NULL) {
@@ -3469,6 +3473,7 @@ shada_read_next_item_start:
       }
       if (HAS_KEY(&it, _shada_buflist_item, f)) {
         e->fname = xmemdupz(it.f.data, it.f.size);
+        TO_SLASH(e->fname);
       }
 
       if (e->pos.lnum <= 0) {
@@ -3547,8 +3552,7 @@ static bool shada_removable(const char *name)
   for (char *p = p_shada; *p;) {
     copy_option_part(&p, part, ARRAY_SIZE(part), ", ");
     if (part[0] == 'r') {
-      home_replace(NULL, part + 1, NameBuff, MAXPATHL, true);
-      size_t n = strlen(NameBuff);
+      size_t n = home_replace(NULL, part + 1, NameBuff, MAXPATHL, true);
       if (mb_strnicmp(NameBuff, new_name, n) == 0) {
         retval = true;
         break;
@@ -3566,8 +3570,7 @@ static bool shada_removable(const char *name)
 ///                                 location.
 ///
 /// @return number of jumplist entries
-static inline size_t shada_init_jumps(PossiblyFreedShadaEntry *jumps,
-                                      Set(ptr_t) *const removable_bufs)
+static inline size_t shada_init_jumps(ShadaEntry *jumps, Set(ptr_t) *const removable_bufs)
 {
   // Initialize jump list
   size_t jumps_size = 0;
@@ -3584,12 +3587,8 @@ static inline size_t shada_init_jumps(PossiblyFreedShadaEntry *jumps,
              curwin->w_jumplistlen);
       continue;
     }
-    const buf_T *const buf = (fm.fmark.fnum == 0
-                              ? NULL
-                              : buflist_findnr(fm.fmark.fnum));
-    if (buf != NULL
-        ? set_has(ptr_t, removable_bufs, (ptr_t)buf)
-        : fm.fmark.fnum != 0) {
+    const buf_T *const buf = (fm.fmark.fnum == 0 ? NULL : buflist_findnr(fm.fmark.fnum));
+    if (buf != NULL ? ignore_buf(buf, removable_bufs) : fm.fmark.fnum != 0) {
       continue;
     }
     const char *const fname =
@@ -3597,36 +3596,35 @@ static inline size_t shada_init_jumps(PossiblyFreedShadaEntry *jumps,
     if (fname == NULL) {
       continue;
     }
-    jumps[jumps_size++] = (PossiblyFreedShadaEntry) {
+    jumps[jumps_size++] = (ShadaEntry) {
       .can_free_entry = false,
+      .type = kSDItemJump,
+      .timestamp = fm.fmark.timestamp,
       .data = {
-        .type = kSDItemJump,
-        .timestamp = fm.fmark.timestamp,
-        .data = {
-          .filemark = {
-            .name = NUL,
-            .mark = fm.fmark.mark,
-            .fname = (char *)fname,
-          }
-        },
-        .additional_data = fm.fmark.additional_data,
-      }
+        .filemark = {
+          .name = NUL,
+          .mark = fm.fmark.mark,
+          .fname = (char *)fname,
+        }
+      },
+      .additional_data = fm.fmark.additional_data,
     };
   } while (jump_iter != NULL);
   return jumps_size;
 }
 
-/// Write registers ShaDa entries in given msgpack_sbuffer.
+/// Gets registers as a msgpack-encoded string, in shada format.
 ///
-/// @param[in]  sbuf  target msgpack_sbuffer to write to.
-String shada_encode_regs(void)
+/// @param scale_ts  Downscale the timestamp to seconds (shada legacy).
+/// @param since     Only registers modified => this time (0: all). Nanoseconds, unless `scale_ts`.
+String shada_encode_regs(bool scale_ts, Timestamp since)
   FUNC_ATTR_NONNULL_ALL
 {
   WriteMergerState *const wms = xcalloc(1, sizeof(*wms));
-  shada_initialize_registers(wms, -1);
+  shada_initialize_registers(wms, -1, scale_ts);
   PackerBuffer packer = packer_string_buffer();
   for (size_t i = 0; i < ARRAY_SIZE(wms->registers); i++) {
-    if (wms->registers[i].data.type == kSDItemRegister) {
+    if (wms->registers[i].type == kSDItemRegister && wms->registers[i].timestamp >= since) {
       if (kSDWriteFailed
           == shada_pack_pfreed_entry(&packer, wms->registers[i], 0)) {
         abort();
@@ -3637,15 +3635,13 @@ String shada_encode_regs(void)
   return packer_take_string(&packer);
 }
 
-/// Write jumplist ShaDa entries in given msgpack_sbuffer.
-///
-/// @param[in]  sbuf            target msgpack_sbuffer to write to.
+/// Gets the jumplist as a msgpack-encoded string, in shada format.
 String shada_encode_jumps(void)
   FUNC_ATTR_NONNULL_ALL
 {
   Set(ptr_t) removable_bufs = SET_INIT;
   find_removable_bufs(&removable_bufs);
-  PossiblyFreedShadaEntry jumps[JUMPLISTSIZE];
+  ShadaEntry jumps[JUMPLISTSIZE];
   size_t jumps_size = shada_init_jumps(jumps, &removable_bufs);
   PackerBuffer packer = packer_string_buffer();
   for (size_t i = 0; i < jumps_size; i++) {
@@ -3656,9 +3652,7 @@ String shada_encode_jumps(void)
   return packer_take_string(&packer);
 }
 
-/// Write buffer list ShaDa entry in given msgpack_sbuffer.
-///
-/// @param[in]  sbuf            target msgpack_sbuffer to write to.
+/// Gets the buffer-list as a msgpack-encoded string, in shada format.
 String shada_encode_buflist(void)
   FUNC_ATTR_NONNULL_ALL
 {
@@ -3674,9 +3668,7 @@ String shada_encode_buflist(void)
   return packer_take_string(&packer);
 }
 
-/// Write global variables ShaDa entries in given msgpack_sbuffer.
-///
-/// @param[in]  sbuf            target msgpack_sbuffer to write to.
+/// Gets global Vimscript variables as a msgpack-encoded string, in shada format.
 String shada_encode_gvars(void)
   FUNC_ATTR_NONNULL_ALL
 {
@@ -3729,4 +3721,52 @@ void shada_read_string(String string, const int flags)
   file_open_buffer(&sd_reader, string.data, string.size);
   shada_read(&sd_reader, flags);
   close_file(&sd_reader);
+}
+
+/// Find the parameter represented by the given character (eg ', :, ", or /),
+/// and return its associated value in the 'shada' string.
+/// Only works for number parameters, not for 'r' or 'n'.
+/// If the parameter is not specified in the string or there is no following
+/// number, return -1.
+int get_shada_parameter(int type)
+{
+  char *p = find_shada_parameter(type);
+  if (p != NULL && ascii_isdigit(*p)) {
+    return atoi(p);
+  }
+  return -1;
+}
+
+/// Find the parameter represented by the given character (eg ''', ':', '"', or
+/// '/') in the 'shada' option and return a pointer to the string after it.
+/// Return NULL if the parameter is not specified in the string.
+char *find_shada_parameter(int type)
+{
+  for (char *p = p_shada; *p; p++) {
+    if (*p == type) {
+      return p + 1;
+    }
+    if (*p == 'n') {                // 'n' is always the last one
+      break;
+    }
+    p = vim_strchr(p, ',');         // skip until next ','
+    if (p == NULL) {                // hit the end without finding parameter
+      break;
+    }
+  }
+  return NULL;
+}
+
+/// Read marks for the current buffer from the ShaDa file, when we support
+/// buffer marks and the buffer has a name.
+void check_marks_read(void)
+{
+  if (!curbuf->b_marks_read && get_shada_parameter('\'') > 0
+      && curbuf->b_ffname != NULL) {
+    shada_read_marks();
+  }
+
+  // Always set b_marks_read; needed when 'shada' is changed to include
+  // the ' parameter after opening a buffer.
+  curbuf->b_marks_read = true;
 }

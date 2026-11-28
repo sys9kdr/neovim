@@ -22,9 +22,7 @@
 #include "nvim/os/time.h"
 #include "nvim/ui_client.h"
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "event/proc.c.generated.h"
-#endif
+#include "event/proc.c.generated.h"
 
 // Time for a process to exit cleanly before we send KILL.
 // For PTY processes SIGTERM is sent first (in case SIGHUP was not enough).
@@ -151,7 +149,7 @@ void proc_teardown(Loop *loop) FUNC_ATTR_NONNULL_ALL
 
 void proc_close_streams(Proc *proc) FUNC_ATTR_NONNULL_ALL
 {
-  wstream_may_close(&proc->in);
+  stream_may_close(&proc->in);
   rstream_may_close(&proc->out);
   rstream_may_close(&proc->err);
 }
@@ -198,7 +196,9 @@ int proc_wait(Proc *proc, int ms, MultiQueue *events)
       LOOP_PROCESS_EVENTS(proc->loop, events, 0);
     }
 
-    proc->status = -2;
+    if (!proc->interrupt) {  // An `interrupt` child may handle SIGINT, keep its status (not -2).
+      proc->status = -2;
+    }
   }
 
   if (proc->refcount == 1) {
@@ -223,20 +223,26 @@ void proc_stop(Proc *proc) FUNC_ATTR_NONNULL_ALL
     return;
   }
   proc->stopped_time = os_hrtime();
-  proc->exit_signal = SIGTERM;
 
   switch (proc->type) {
   case kProcTypeUv:
-    os_proc_tree_kill(proc->pid, SIGTERM);
+#ifdef MSWIN
+    proc->exit_signal = SIGTERM;
+#else
+    proc->exit_signal = proc->interrupt ? (uint8_t)SIGINT : (uint8_t)SIGTERM;
+#endif
+    os_proc_tree_kill(proc->pid, proc->exit_signal);
     break;
   case kProcTypePty:
     // close all streams for pty processes to send SIGHUP to the process
+    proc->exit_signal = SIGHUP;
     proc_close_streams(proc);
     pty_proc_close_master((PtyProc *)proc);
     break;
   }
 
   // (Re)start timer to verify that stopped process(es) died.
+  uv_update_time(&proc->loop->uv);  // See time_watcher_start().
   uv_timer_start(&proc->loop->children_kill_timer, children_kill_cb,
                  KILL_TIMEOUT_MS, 0);
 }
@@ -263,7 +269,7 @@ static void children_kill_cb(uv_timer_t *handle)
       continue;
     }
     uint64_t term_sent = UINT64_MAX == proc->stopped_time;
-    if (kProcTypePty != proc->type || term_sent) {
+    if ((kProcTypePty != proc->type && !proc->interrupt) || term_sent) {
       proc->exit_signal = SIGKILL;
       os_proc_tree_kill(proc->pid, SIGKILL);
     } else {
@@ -315,10 +321,8 @@ static void decref(Proc *proc)
 static void proc_close(Proc *proc)
   FUNC_ATTR_NONNULL_ARG(1)
 {
-  if (proc_is_tearing_down && (proc->detach || proc->type == kProcTypePty)
-      && proc->closed) {
-    // If a detached/pty process dies while tearing down it might get closed
-    // twice.
+  if (proc_is_tearing_down && proc->closed && (proc->detach || proc->type == kProcTypePty)) {
+    // If a detached/pty process dies while tearing down it might get closed twice.
     return;
   }
   assert(!proc->closed);
@@ -351,25 +355,35 @@ static void flush_stream(Proc *proc, RStream *stream)
     return;
   }
 
-  // Maximal remaining data size of terminated process is system
-  // buffer size.
-  // Also helps with a child process that keeps the output streams open. If it
-  // keeps sending data, we only accept as much data as the system buffer size.
-  // Otherwise this would block cleanup/teardown.
-  int system_buffer_size = 0;
-  int err = uv_recv_buffer_size((uv_handle_t *)&stream->s.uv.pipe,
-                                &system_buffer_size);
-  if (err) {
-    system_buffer_size = ARENA_BLOCK_SIZE;
+  size_t max_bytes = SIZE_MAX;
+#ifdef MSWIN
+  if (true) {
+#else
+  // Don't limit remaining data size of PTY master unless when tearing down, as it may
+  // have more remaining data than system buffer size (at least on Linux). #3030
+  if (proc->type != kProcTypePty || proc_is_tearing_down) {
+#endif
+    // Maximal remaining data size of terminated process is system buffer size.
+    // Also helps with a child process that keeps the output streams open. If it
+    // keeps sending data, we only accept as much data as the system buffer size.
+    // Otherwise this would block cleanup/teardown.
+    int system_buffer_size = 0;
+    // All members of the stream->s.uv union share the same address.
+    int err = uv_recv_buffer_size((uv_handle_t *)&stream->s.uv, &system_buffer_size);
+    if (err != 0) {
+      system_buffer_size = ARENA_BLOCK_SIZE;
+    }
+    max_bytes = stream->num_bytes + (size_t)system_buffer_size;
   }
 
-  size_t max_bytes = stream->num_bytes + (size_t)system_buffer_size;
-
   // Read remaining data.
-  while (!stream->s.closed && stream->num_bytes < max_bytes) {
-    // Remember number of bytes before polling
+  while (!stream->s.closed && stream->num_bytes < max_bytes && !got_int) {
+    // Remember number of bytes before polling.
     size_t num_bytes = stream->num_bytes;
 
+    if (proc->type == kProcTypePty && !stream->did_eof) {
+      pty_proc_flush_master((PtyProc *)proc);
+    }
     // Poll for data and process the generated events.
     loop_poll_events(proc->loop, 0);
     if (stream->s.events) {
@@ -427,20 +441,17 @@ static void exit_event(void **argv)
   }
 }
 
-void exit_from_channel(int status)
+/// Performs self-exit because the primary RPC channel was closed.
+void exit_on_closed_chan(int status)
 {
+  DLOG("self-exit triggered by closed RPC channel...");
   multiqueue_put(main_loop.fast_events, exit_event, (void *)(intptr_t)status);
 }
 
 static void on_proc_exit(Proc *proc)
 {
   Loop *loop = proc->loop;
-  ILOG("exited: pid=%d status=%d stoptime=%" PRIu64, proc->pid, proc->status,
-       proc->stopped_time);
-
-  if (ui_client_channel_id) {
-    exit_from_channel(proc->status);
-  }
+  ILOG("child exited: pid=%d status=%d" PRIu64, proc->pid, proc->status);
 
   // Process has terminated, but there could still be data to be read from the
   // OS. We are still in the libuv loop, so we cannot call code that polls for

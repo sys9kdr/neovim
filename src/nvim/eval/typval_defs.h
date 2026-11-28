@@ -53,13 +53,14 @@ typedef struct dictvar_S dict_T;
 typedef struct partial_S partial_T;
 typedef struct blobvar_S blob_T;
 
-typedef struct ufunc ufunc_T;
+typedef struct ufunc_S ufunc_T;
 
 typedef enum {
   kCallbackNone = 0,
   kCallbackFuncref,
   kCallbackPartial,
   kCallbackLua,
+  kCallbackExpr,   ///< Vimscript expression, for "expr" options.
 } CallbackType;
 
 typedef struct {
@@ -67,6 +68,7 @@ typedef struct {
     char *funcref;
     partial_T *partial;
     LuaRef luaref;
+    char *expr;    ///< kCallbackExpr: Vimscript, for "expr" options.
   } data;
   CallbackType type;
 } Callback;
@@ -191,7 +193,7 @@ struct listvar_S {
   int lv_refcount;  ///< Reference count.
   int lv_len;  ///< Number of items.
   int lv_idx;  ///< Index of a cached item, used for optimising repeated l[idx].
-  int lv_copyID;  ///< ID used by deepcopy().
+  int64_t lv_copyID;  ///< ID used by deepcopy().
   VarLockStatus lv_lock;  ///< Zero, VAR_LOCKED, VAR_FIXED.
 
   LuaRef lua_table_ref;
@@ -254,7 +256,7 @@ struct dictvar_S {
   ScopeType dv_scope;     ///< Non-zero (#VAR_SCOPE, #VAR_DEF_SCOPE) if
                           ///< dictionary represents a scope (i.e. g:, l: …).
   int dv_refcount;        ///< Reference count.
-  int dv_copyID;          ///< ID used when recursivery traversing a value.
+  int64_t dv_copyID;      ///< ID used when recursivery traversing a value.
   hashtab_T dv_hashtab;   ///< Hashtab containing all items.
   dict_T *dv_copydict;    ///< Copied dict used by deepcopy().
   dict_T *dv_used_next;   ///< Next dictionary in used dictionaries list.
@@ -286,13 +288,8 @@ typedef struct {
   scid_T sc_sid;     ///< script ID
   int sc_seq;        ///< sourcing sequence number
   linenr_T sc_lnum;  ///< line number
+  uint64_t sc_chan;  ///< Only used when sc_sid is SID_API_CLIENT.
 } sctx_T;
-
-/// Stores an identifier of a script or channel that last set an option.
-typedef struct {
-  sctx_T script_ctx;       /// script context where the option was last set
-  uint64_t channel_id;     /// Only used when script_id is SID_API_CLIENT.
-} LastSet;
 
 enum { MAX_FUNC_ARGS = 20, };  ///< Maximum number of function arguments
 enum { VAR_SHORT_LEN = 20, };  ///< Short variable name length
@@ -321,17 +318,17 @@ struct funccall_S {
   funccall_T *fc_caller;             ///< Calling function or NULL; or next funccal in
                                      ///< list pointed to by previous_funccal.
   int fc_refcount;                   ///< Number of user functions that reference this funccall.
-  int fc_copyID;                     ///< CopyID used for garbage collection.
+  int64_t fc_copyID;                 ///< CopyID used for garbage collection.
   garray_T fc_ufuncs;                ///< List of ufunc_T* which keep a reference to "fc_func".
 };
 
 /// Structure to hold info for a user function.
-struct ufunc {
+struct ufunc_S {
   int uf_varargs;       ///< variable nr of arguments
   int uf_flags;
   int uf_calls;         ///< nr of active calls
   bool uf_cleared;       ///< func_clear() was already called
-  garray_T uf_args;          ///< arguments
+  garray_T uf_args;          ///< arguments, including optional arguments
   garray_T uf_def_args;      ///< default argument expressions
   garray_T uf_lines;         ///< function lines
   int uf_profiling;     ///< true when func is being profiled
@@ -357,14 +354,15 @@ struct ufunc {
   funccall_T *uf_scoped;       ///< l: local variables for closure
   char *uf_name_exp;    ///< if "uf_name[]" starts with SNR the name with
                         ///< "<SNR>" as a string, otherwise NULL
-  char uf_name[];    ///< Name of function (actual size equals name);
-                     ///< can start with <SNR>123_
-                     ///< (<SNR> is K_SPECIAL KS_EXTRA KE_SNR)
+  size_t uf_namelen;    ///< Length of uf_name (excluding the NUL)
+  char uf_name[];       ///< Name of function (actual size equals name);
+                        ///< can start with <SNR>123_
+                        ///< (<SNR> is K_SPECIAL KS_EXTRA KE_SNR)
 };
 
 struct partial_S {
   int pt_refcount;    ///< Reference count.
-  int pt_copyID;
+  int64_t pt_copyID;
   char *pt_name;      ///< Function name; when NULL use pt_func->name.
   ufunc_T *pt_func;   ///< Function pointer; when NULL lookup function with pt_name.
   bool pt_auto;       ///< When true the partial was created by using dict.member

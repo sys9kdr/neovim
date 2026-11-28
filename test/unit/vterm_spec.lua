@@ -1,5 +1,6 @@
 local t = require('test.unit.testutil')
-local itp = t.gen_itp(it)
+local describe, before_each, pending = t.describe, t.before_each, t.pending
+local itp = t.gen_itp(t.it)
 local bit = require('bit')
 
 --- @class vterm
@@ -17,6 +18,9 @@ local bit = require('bit')
 --- @field VTERM_KEY_NONE integer
 --- @field VTERM_KEY_TAB integer
 --- @field VTERM_KEY_UP integer
+--- @field VTERM_KEY_BACKSPACE integer
+--- @field VTERM_KEY_ESCAPE integer
+--- @field VTERM_KEY_DEL integer
 --- @field VTERM_MOD_ALT integer
 --- @field VTERM_MOD_CTRL integer
 --- @field VTERM_MOD_SHIFT integer
@@ -28,6 +32,7 @@ local bit = require('bit')
 --- @field parser_sos function
 --- @field parser_text function
 --- @field print_color function
+--- @field schar_get fun(any, any):integer
 --- @field screen_sb_clear function
 --- @field screen_sb_popline function
 --- @field screen_sb_pushline function
@@ -43,6 +48,8 @@ local bit = require('bit')
 --- @field state_setpenattr function
 --- @field state_settermprop function
 --- @field term_output function
+--- @field utf_ptr2char fun(any):integer
+--- @field utf_ptr2len fun(any):integer
 --- @field vterm_input_write function
 --- @field vterm_keyboard_end_paste function
 --- @field vterm_keyboard_key function
@@ -88,9 +95,31 @@ local vterm = t.cimport(
   './src/nvim/vterm/screen.h',
   './src/nvim/vterm/state.h',
   './src/nvim/vterm/vterm.h',
-  './src/nvim/vterm/vterm_internal.h',
+  './src/nvim/vterm/vterm_internal_defs.h',
   './test/unit/fixtures/vterm_test.h'
 )
+
+-- libvterm stores pointers to these callback structs instead of copying them.
+-- Keep the cdata alive for as long as the owning handle exists, and let the
+-- weak-key table release everything once the handle itself becomes unreachable.
+local callback_structs = setmetatable({}, { __mode = 'k' })
+
+---@param owner any
+---@param ... any
+local function keep_callback_structs(owner, ...)
+  local refs = callback_structs[owner]
+  if refs == nil then
+    refs = {}
+    callback_structs[owner] = refs
+  end
+
+  for i = 1, select('#', ...) do
+    local ref = select(i, ...)
+    if ref ~= nil then
+      refs[#refs + 1] = ref
+    end
+  end
+end
 
 --- @return string
 local function read_rm()
@@ -131,6 +160,7 @@ local function wantparser(vt)
   parser_cbs['sos'] = vterm.parser_sos
 
   vterm.vterm_parser_set_callbacks(vt, parser_cbs, nil)
+  keep_callback_structs(vt, parser_cbs)
 end
 
 --- @return any
@@ -173,23 +203,27 @@ local function wantstate(vt, opts)
   vterm.vterm_state_set_bold_highbright(state, 1)
   vterm.vterm_state_reset(state, 1)
 
-  local fallbacks = t.ffi.new('VTermStateFallbacks')
-  fallbacks['control'] = parser_control
-  fallbacks['csi'] = vterm.parser_csi
-  fallbacks['osc'] = vterm.parser_osc
-  fallbacks['dcs'] = vterm.parser_dcs
-  fallbacks['apc'] = vterm.parser_apc
-  fallbacks['pm'] = vterm.parser_pm
-  fallbacks['sos'] = vterm.parser_sos
+  local fallback_cbs
+  if opts.f then
+    fallback_cbs = t.ffi.new('VTermStateFallbacks')
+    fallback_cbs['control'] = parser_control
+    fallback_cbs['csi'] = vterm.parser_csi
+    fallback_cbs['osc'] = vterm.parser_osc
+    fallback_cbs['dcs'] = vterm.parser_dcs
+    fallback_cbs['apc'] = vterm.parser_apc
+    fallback_cbs['pm'] = vterm.parser_pm
+    fallback_cbs['sos'] = vterm.parser_sos
+  end
 
   vterm.want_state_scrollback = opts.b or false
   vterm.want_state_erase = opts.e or false
-  vterm.vterm_state_set_unrecognised_fallbacks(state, opts.f and fallbacks or nil, nil)
+  vterm.vterm_state_set_unrecognised_fallbacks(state, fallback_cbs, nil)
   vterm.want_state_putglyph = opts.g or false
   vterm.want_state_moverect = opts.m or false
   vterm.want_state_settermprop = opts.p or false
   vterm.want_state_scrollrect = opts.s or false
 
+  keep_callback_structs(state, state_cbs, selection_cbs, fallback_cbs)
   return state
 end
 
@@ -224,6 +258,7 @@ local function wantscreen(vt, opts)
     vterm.vterm_screen_enable_reflow(screen, true)
   end
 
+  keep_callback_structs(screen, screen_cbs)
   return screen
 end
 
@@ -239,6 +274,13 @@ end
 
 local function push(input, vt)
   vterm.vterm_input_write(vt, input, string.len(input))
+end
+
+-- vterm_input_write() can synchronously invoke the Lua callbacks installed
+-- above. LuaJIT must not JIT-compile an FFI call that re-enters Lua, or the
+-- test can panic with "bad callback".
+if jit then
+  jit.off(push, true)
 end
 
 local function expect(expected)
@@ -273,13 +315,14 @@ local function lineinfo(row, expected, state)
   local dhl = info.doubleheight == 1
   local cont = info.continuation == 1
 
-  t.eq(dwl, expected.dwl or false)
-  t.eq(dhl, expected.dhl or false)
-  t.eq(cont, expected.cont or false)
+  t.eq(expected.dwl or false, dwl)
+  t.eq(expected.dhl or false, dhl)
+  t.eq(expected.cont or false, cont)
 end
 
 local function pen(attribute, expected, state)
-  local is_bool = { bold = true, italic = true, blink = true, reverse = true }
+  local is_bool =
+    { bold = true, italic = true, blink = true, reverse = true, dim = true, overline = true }
   local vterm_attribute = {
     bold = vterm.VTERM_ATTR_BOLD,
     underline = vterm.VTERM_ATTR_UNDERLINE,
@@ -287,6 +330,8 @@ local function pen(attribute, expected, state)
     blink = vterm.VTERM_ATTR_BLINK,
     reverse = vterm.VTERM_ATTR_REVERSE,
     font = vterm.VTERM_ATTR_FONT,
+    dim = vterm.VTERM_ATTR_DIM,
+    overline = vterm.VTERM_ATTR_OVERLINE,
   }
 
   local val = t.ffi.new('VTermValue') --- @type {boolean: integer}
@@ -360,7 +405,7 @@ local function screen_cell(row, col, expected, screen)
   pos['row'] = row
   pos['col'] = col
 
-  local cell = t.ffi.new('VTermScreenCell')
+  local cell = t.ffi.new('VTermScreenCell') ---@type any
   vterm.vterm_screen_get_cell(screen, pos, cell)
 
   local buf = t.ffi.new('unsigned char[32]')
@@ -380,11 +425,13 @@ local function screen_cell(row, col, expected, screen)
   end
   actual = string.format('%s} width=%d attrs={', actual, cell['width'])
   actual = actual .. (cell['attrs'].bold ~= 0 and 'B' or '')
+  actual = actual .. (cell['attrs'].dim ~= 0 and 'D' or '')
   actual = actual
     .. (cell['attrs'].underline ~= 0 and string.format('U%d', cell['attrs'].underline) or '')
   actual = actual .. (cell['attrs'].italic ~= 0 and 'I' or '')
   actual = actual .. (cell['attrs'].blink ~= 0 and 'K' or '')
   actual = actual .. (cell['attrs'].reverse ~= 0 and 'R' or '')
+  actual = actual .. (cell['attrs'].overline ~= 0 and 'O' or '')
   actual = actual .. (cell['attrs'].font ~= 0 and string.format('F%d', cell['attrs'].font) or '')
   actual = actual .. (cell['attrs'].small ~= 0 and 'S' or '')
   if cell['attrs'].baseline ~= 0 then
@@ -500,6 +547,18 @@ local function strp_key(input_key)
 
   if input_key == 'enter' then
     return vterm.VTERM_KEY_ENTER
+  end
+
+  if input_key == 'bs' then
+    return vterm.VTERM_KEY_BACKSPACE
+  end
+
+  if input_key == 'del' then
+    return vterm.VTERM_KEY_DEL
+  end
+
+  if input_key == 'esc' then
+    return vterm.VTERM_KEY_ESCAPE
   end
 
   if input_key == 'f1' then
@@ -974,6 +1033,7 @@ describe('vterm', function()
     push('e' .. string.rep('\xCC\x81', 20), vt)
     expect('putglyph 65,301,301,301,301,301,301,301,301,301,301,301,301,301,301 1 0,0') -- and nothing more
 
+    -- Combining across buffers multiple times
     reset(state, nil)
     push('e', vt)
     expect('putglyph 65 1 0,0')
@@ -981,6 +1041,32 @@ describe('vterm', function()
     expect('putglyph 65,301 1 0,0')
     push('\xCC\x82', vt)
     expect('putglyph 65,301,302 1 0,0')
+
+    -- Combining across buffers at right edge
+    reset(state, nil)
+    push('\x1b[5;80H', vt)
+    push('e', vt)
+    expect('putglyph 65 1 4,79')
+    push('\xCC\x81', vt)
+    expect('putglyph 65,301 1 4,79')
+    push('\xCC\x82Z', vt)
+    expect('putglyph 65,301,302 1 4,79\nputglyph 5a 1 5,0')
+
+    -- Combining regional indicators
+    reset(state, nil)
+    push('\x1b[5;77H', vt)
+    push('🇦', vt)
+    expect('putglyph 1f1e6 2 4,76')
+    push('🇩', vt)
+    expect('putglyph 1f1e6,1f1e9 2 4,76')
+    push('🇱', vt)
+    expect('putglyph 1f1f1 2 4,78')
+    push('🇮', vt)
+    expect('putglyph 1f1f1,1f1ee 2 4,78')
+    push('🇲', vt)
+    expect('putglyph 1f1f2 2 5,0')
+    push('🇨', vt)
+    expect('putglyph 1f1f2,1f1e8 2 5,0')
 
     -- emoji with ZWJ and variant selectors, as one chunk
     reset(state, nil)
@@ -1131,7 +1217,7 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     push('\x1b[0F', vt)
     cursor(0, 0, state)
 
-    -- Cursor Horizonal Absolute
+    -- Cursor Horizontal Absolute
     push('\n', vt)
     cursor(1, 0, state)
     push('\x1b[20G', vt)
@@ -1705,12 +1791,6 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     push('#', vt)
     expect('putglyph 23 1 0,0')
 
-    -- Designate G0=UK
-    reset(state, nil)
-    push('\x1b(A', vt)
-    push('#', vt)
-    expect('putglyph a3 1 0,0')
-
     -- Designate G0=DEC drawing
     reset(state, nil)
     push('\x1b(0', vt)
@@ -1788,11 +1868,20 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     expect('putglyph 2592 1 0,1')
 
     vterm.vterm_set_utf8(vt, true)
+
+    -- Mixed US-ASCII and UTF-8
     -- U+0108 == c4 88
     reset(state, nil)
     push('\x1b(B', vt)
     push('AB\xc4\x88D', vt)
     expect('putglyph 41 1 0,0\nputglyph 42 1 0,1\nputglyph 108 1 0,2\nputglyph 44 1 0,3')
+
+    -- Split UTF-8 after US-ASCII
+    reset(state, nil)
+    push('AB\xc4', vt)
+    expect('putglyph 41 1 0,0\nputglyph 42 1 0,1')
+    push('\x88D', vt)
+    expect('putglyph 108 1 0,2\nputglyph 44 1 0,3')
   end)
 
   itp('15state_mode', function()
@@ -2067,6 +2156,18 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     mousebtn('u', 1, vt)
     expect_output('\x1b[<0;301;301m')
 
+    -- Button 8 on SGR extended encoding mode
+    mousebtn('d', 8, vt)
+    expect_output('\x1b[<128;301;301M')
+    mousebtn('u', 8, vt)
+    expect_output('\x1b[<128;301;301m')
+
+    -- Button 9 on SGR extended encoding mode
+    mousebtn('d', 9, vt)
+    expect_output('\x1b[<129;301;301M')
+    mousebtn('u', 9, vt)
+    expect_output('\x1b[<129;301;301m')
+
     -- DECRQM on SGR extended encoding mode
     push('\x1b[?1005$p', vt)
     expect_output('\x1b[?1005;2$y')
@@ -2080,6 +2181,18 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     mousebtn('d', 1, vt)
     expect_output('\x1b[0;301;301M')
     mousebtn('u', 1, vt)
+    expect_output('\x1b[3;301;301M')
+
+    -- Button 8 on rxvt extended encoding mode
+    mousebtn('d', 8, vt)
+    expect_output('\x1b[128;301;301M')
+    mousebtn('u', 8, vt)
+    expect_output('\x1b[3;301;301M')
+
+    -- Button 9 on rxvt extended encoding mode
+    mousebtn('d', 9, vt)
+    expect_output('\x1b[129;301;301M')
+    mousebtn('u', 9, vt)
     expect_output('\x1b[3;301;301M')
 
     -- DECRQM on rxvt extended encoding mode
@@ -2327,65 +2440,83 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     local vt = init()
     local state = wantstate(vt)
 
+    -- Disambiguate escape codes enabled
+    push('\x1b[>1u', vt)
+
     -- Unmodified ASCII
-    inchar(41, vt)
-    expect('output 29')
-    inchar(61, vt)
-    expect('output 3d')
+    inchar(0x41, vt)
+    expect_output('A')
+    inchar(0x61, vt)
+    expect_output('a')
 
     -- Ctrl modifier on ASCII letters
-    inchar(41, vt, { C = true })
-    expect('output 1b,5b,34,31,3b,35,75')
-    inchar(61, vt, { C = true })
-    expect('output 1b,5b,36,31,3b,35,75')
+    inchar(0x41, vt, { C = true })
+    expect_output('\x1b[97;6u')
+    inchar(0x61, vt, { C = true })
+    expect_output('\x1b[97;5u')
 
     -- Alt modifier on ASCII letters
-    inchar(41, vt, { A = true })
-    expect('output 1b,29')
-    inchar(61, vt, { A = true })
-    expect('output 1b,3d')
+    inchar(0x41, vt, { A = true })
+    expect_output('\x1b[97;4u')
+    inchar(0x61, vt, { A = true })
+    expect_output('\x1b[97;3u')
 
     -- Ctrl-Alt modifier on ASCII letters
-    inchar(41, vt, { C = true, A = true })
-    expect('output 1b,5b,34,31,3b,37,75')
-    inchar(61, vt, { C = true, A = true })
-    expect('output 1b,5b,36,31,3b,37,75')
+    inchar(0x41, vt, { C = true, A = true })
+    expect_output('\x1b[97;8u')
+    inchar(0x61, vt, { C = true, A = true })
+    expect_output('\x1b[97;7u')
 
-    -- Special handling of Ctrl-I
-    inchar(49, vt)
-    expect('output 31')
-    inchar(69, vt)
-    expect('output 45')
-    inchar(49, vt, { C = true })
-    expect('output 1b,5b,34,39,3b,35,75')
-    inchar(69, vt, { C = true })
-    expect('output 1b,5b,36,39,3b,35,75')
-    inchar(49, vt, { A = true })
-    expect('output 1b,31')
-    inchar(69, vt, { A = true })
-    expect('output 1b,45')
-    inchar(49, vt, { A = true, C = true })
-    expect('output 1b,5b,34,39,3b,37,75')
-    inchar(69, vt, { A = true, C = true })
-    expect('output 1b,5b,36,39,3b,37,75')
+    -- Ctrl-I is disambiguated
+    inchar(0x49, vt)
+    expect_output('I')
+    inchar(0x69, vt)
+    expect_output('i')
+    inchar(0x49, vt, { C = true })
+    expect_output('\x1b[105;6u')
+    inchar(0x69, vt, { C = true })
+    expect_output('\x1b[105;5u')
+    inchar(0x49, vt, { A = true })
+    expect_output('\x1b[105;4u')
+    inchar(0x69, vt, { A = true })
+    expect_output('\x1b[105;3u')
+    inchar(0x49, vt, { A = true, C = true })
+    expect_output('\x1b[105;8u')
+    inchar(0x69, vt, { A = true, C = true })
+    expect_output('\x1b[105;7u')
+
+    -- Ctrl+Digits
+    for i = 0, 9 do
+      local c = 0x30 + i
+      inchar(c, vt)
+      expect_output(tostring(i))
+      inchar(c, vt, { C = true })
+      expect_output(string.format('\x1b[%d;5u', c))
+      inchar(c, vt, { C = true, S = true })
+      expect_output(string.format('\x1b[%d;6u', c))
+      inchar(c, vt, { C = true, A = true })
+      expect_output(string.format('\x1b[%d;7u', c))
+      inchar(c, vt, { C = true, A = true, S = true })
+      expect_output(string.format('\x1b[%d;8u', c))
+    end
 
     -- Special handling of Space
-    inchar(20, vt)
-    expect('output 14')
-    inchar(20, vt, { S = true })
-    expect('output 14')
-    inchar(20, vt, { C = true })
-    expect('output 1b,5b,32,30,3b,35,75')
-    inchar(20, vt, { C = true, S = true })
-    expect('output 1b,5b,32,30,3b,35,75')
-    inchar(20, vt, { A = true })
-    expect('output 1b,14')
-    inchar(20, vt, { S = true, A = true })
-    expect('output 1b,14')
-    inchar(20, vt, { C = true, A = true })
-    expect('output 1b,5b,32,30,3b,37,75')
-    inchar(20, vt, { S = true, C = true, A = true })
-    expect('output 1b,5b,32,30,3b,37,75')
+    inchar(0x20, vt)
+    expect_output(' ')
+    inchar(0x20, vt, { S = true })
+    expect_output('\x1b[32;2u')
+    inchar(0x20, vt, { C = true })
+    expect_output('\x1b[32;5u')
+    inchar(0x20, vt, { C = true, S = true })
+    expect_output('\x1b[32;6u')
+    inchar(0x20, vt, { A = true })
+    expect_output('\x1b[32;3u')
+    inchar(0x20, vt, { S = true, A = true })
+    expect_output('\x1b[32;4u')
+    inchar(0x20, vt, { C = true, A = true })
+    expect_output('\x1b[32;7u')
+    inchar(0x20, vt, { S = true, C = true, A = true })
+    expect_output('\x1b[32;8u')
 
     -- Cursor keys in reset (cursor) mode
     inkey('up', vt)
@@ -2416,21 +2547,65 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     inkey('up', vt, { C = true })
     expect_output('\x1b[1;5A')
 
-    -- Shift-Tab should be different
+    -- Tab
     inkey('tab', vt)
     expect_output('\x09')
     inkey('tab', vt, { S = true })
-    expect_output('\x1b[Z')
+    expect_output('\x1b[9;2u')
     inkey('tab', vt, { C = true })
     expect_output('\x1b[9;5u')
     inkey('tab', vt, { A = true })
-    expect_output('\x1b\x09')
+    expect_output('\x1b[9;3u')
     inkey('tab', vt, { C = true, A = true })
     expect_output('\x1b[9;7u')
+
+    -- Backspace
+    inkey('bs', vt)
+    expect_output('\x7f')
+    inkey('bs', vt, { S = true })
+    expect_output('\x1b[127;2u')
+    inkey('bs', vt, { C = true })
+    expect_output('\x1b[127;5u')
+    inkey('bs', vt, { A = true })
+    expect_output('\x1b[127;3u')
+    inkey('bs', vt, { C = true, A = true })
+    expect_output('\x1b[127;7u')
+
+    -- DEL
+    inkey('del', vt)
+    expect_output('\x1b[3~')
+    inkey('del', vt, { S = true })
+    expect_output('\x1b[3;2~')
+    inkey('del', vt, { C = true })
+    expect_output('\x1b[3;5~')
+    inkey('del', vt, { A = true })
+    expect_output('\x1b[3;3~')
+    inkey('del', vt, { C = true, A = true })
+    expect_output('\x1b[3;7~')
+
+    -- ESC
+    inkey('esc', vt)
+    expect_output('\x1b[27;1u')
+    inkey('esc', vt, { S = true })
+    expect_output('\x1b[27;2u')
+    inkey('esc', vt, { C = true })
+    expect_output('\x1b[27;5u')
+    inkey('esc', vt, { A = true })
+    expect_output('\x1b[27;3u')
+    inkey('esc', vt, { C = true, A = true })
+    expect_output('\x1b[27;7u')
 
     -- Enter in linefeed mode
     inkey('enter', vt)
     expect_output('\x0d')
+    inkey('enter', vt, { S = true })
+    expect_output('\x1b[13;2u')
+    inkey('enter', vt, { C = true })
+    expect_output('\x1b[13;5u')
+    inkey('enter', vt, { A = true })
+    expect_output('\x1b[13;3u')
+    inkey('enter', vt, { C = true, A = true })
+    expect_output('\x1b[13;7u')
 
     -- Enter in newline mode
     push('\x1b[20h', vt)
@@ -2451,7 +2626,7 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
 
     -- Keypad in DECKPNM
     inkey('kp0', vt)
-    expect_output('0')
+    expect_output('\x1b[57399;1u')
 
     -- Keypad in DECKPAM
     push('\x1b=', vt)
@@ -2481,6 +2656,93 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     expect_output('\x1b[I')
     vterm.vterm_state_focus_out(state)
     expect_output('\x1b[O')
+
+    -- Synchronized output mode 2026
+    push('\x1b[?2026h', vt)
+    expect('settermprop 11 true')
+    push('\x1b[?2026l', vt)
+    expect('settermprop 11 false')
+
+    -- DECRQM on synchronized output
+    push('\x1b[?2026h', vt)
+    expect('settermprop 11 true')
+    push('\x1b[?2026$p', vt)
+    expect_output('\x1b[?2026;1$y')
+    push('\x1b[?2026l', vt)
+    expect('settermprop 11 false')
+    push('\x1b[?2026$p', vt)
+    expect_output('\x1b[?2026;2$y')
+
+    -- Disambiguate escape codes disabled
+    push('\x1b[<u', vt)
+
+    -- Unmodified ASCII
+    inchar(0x41, vt)
+    expect_output('A')
+    inchar(0x61, vt)
+    expect_output('a')
+
+    -- Ctrl modifier on ASCII letters
+    inchar(0x41, vt, { C = true })
+    expect_output('\x01')
+    inchar(0x61, vt, { C = true })
+    expect_output('\x01')
+
+    -- Alt modifier on ASCII letters
+    inchar(0x41, vt, { A = true })
+    expect_output('\x1bA')
+    inchar(0x61, vt, { A = true })
+    expect_output('\x1ba')
+
+    -- Ctrl-Alt modifier on ASCII letters
+    inchar(0x41, vt, { C = true, A = true })
+    expect_output('\x1b\x01')
+    inchar(0x61, vt, { C = true, A = true })
+    expect_output('\x1b\x01')
+
+    -- Ctrl-I is ambiguous
+    inchar(0x49, vt)
+    expect_output('I')
+    inchar(0x69, vt)
+    expect_output('i')
+    inchar(0x49, vt, { C = true })
+    expect_output('\x09')
+    inchar(0x69, vt, { C = true })
+    expect_output('\x09')
+    inchar(0x49, vt, { A = true })
+    expect_output('\x1bI')
+    inchar(0x69, vt, { A = true })
+    expect_output('\x1bi')
+    inchar(0x49, vt, { A = true, C = true })
+    expect_output('\x1b\x09')
+    inchar(0x69, vt, { A = true, C = true })
+    expect_output('\x1b\x09')
+
+    -- Ctrl+Digits
+    inchar(0x30, vt, { C = true })
+    expect_output('0')
+    inchar(0x31, vt, { C = true })
+    expect_output('1')
+    inchar(0x32, vt, { C = true })
+    expect_output('\x00')
+    inchar(0x33, vt, { C = true })
+    expect_output('\x1b')
+    inchar(0x34, vt, { C = true })
+    expect_output('\x1c')
+    inchar(0x35, vt, { C = true })
+    expect_output('\x1d')
+    inchar(0x36, vt, { C = true })
+    expect_output('\x1e')
+    inchar(0x37, vt, { C = true })
+    expect_output('\x1f')
+    inchar(0x38, vt, { C = true })
+    expect_output('\x7f')
+    inchar(0x39, vt, { C = true })
+    expect_output('9')
+
+    -- Ctrl+/
+    inchar(0x2F, vt, { C = true })
+    expect_output('\x1f')
   end)
 
   itp('26state_query', function()
@@ -2490,7 +2752,7 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     -- DA
     reset(state, nil)
     push('\x1b[c', vt)
-    expect_output('\x1b[?1;2c')
+    expect_output('\x1b[?61;22;52c')
 
     -- XTVERSION
     reset(state, nil)
@@ -2744,6 +3006,30 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     pen('font', 0, state)
     push('\x1b[11m\x1b[m', vt)
     pen('font', 0, state)
+
+    -- Dim
+    push('\x1b[2m', vt)
+    pen('dim', true, state)
+    push('\x1b[22m', vt)
+    pen('dim', false, state)
+    push('\x1b[2m\x1b[m', vt)
+    pen('dim', false, state)
+
+    -- Bold and Dim interaction (SGR 22 turns off both)
+    push('\x1b[1;2m', vt)
+    pen('bold', true, state)
+    pen('dim', true, state)
+    push('\x1b[22m', vt)
+    pen('bold', false, state)
+    pen('dim', false, state)
+
+    -- Overline
+    push('\x1b[53m', vt)
+    pen('overline', true, state)
+    push('\x1b[55m', vt)
+    pen('overline', false, state)
+    push('\x1b[53m\x1b[m', vt)
+    pen('overline', false, state)
 
     -- TODO(dundargoc): fix
     -- Foreground
@@ -3104,7 +3390,7 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
       screen
     )
 
-    -- Outputing CJK doublewidth in 80th column should wraparound to next line and not crash"
+    -- Outputting CJK doublewidth in 80th column should wraparound to next line and not crash"
     reset(nil, screen)
     push('\x1b[80G\xEF\xBC\x90', vt)
     screen_cell(0, 79, '{} width=1 attrs={} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
@@ -3279,6 +3565,14 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     screen_cell(0, 8, '{78} width=1 attrs={} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
     screen_cell(0, 9, '{30} width=1 attrs={S_} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
     screen_cell(0, 10, '{32} width=1 attrs={S^} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
+
+    -- Dim
+    push('\x1b[2mI\x1b[m', vt)
+    screen_cell(0, 11, '{49} width=1 attrs={D} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
+
+    -- Overline
+    push('\x1b[53mJ\x1b[m', vt)
+    screen_cell(0, 12, '{4a} width=1 attrs={O} fg=rgb(240,240,240) bg=rgb(0,0,0)', screen)
 
     -- EL sets only colours to end of line, not other attrs
     push('\x1b[H\x1b[7;33;44m\x1b[K', vt)
@@ -3506,6 +3800,28 @@ putglyph 1f3f4,200d,2620,fe0f 2 0,4]])
     push('\x1b[2;1Habc\r\n\x1b[H', vt)
     resize(1, 1, vt)
     cursor(0, 0, state)
+
+    reset(state, screen)
+    resize(4, 4, vt)
+    push('ABCD\r\nX', vt)
+    screen_row(0, 'ABCD', screen, vt.cols)
+    screen_row(1, 'X', screen, vt.cols)
+    cursor(1, 1, state)
+    resize(4, 5, vt)
+    screen_row(0, 'ABCD', screen, vt.cols)
+    screen_row(1, 'X', screen, vt.cols)
+    cursor(1, 1, state)
+
+    reset(state, screen)
+    resize(4, 4, vt)
+    push('ABCD\r\nX', vt)
+    cursor(1, 1, state)
+    resize(3, 4, vt)
+    screen_row(0, 'ABCD', screen, vt.cols)
+    screen_row(1, 'X', screen, vt.cols)
+    cursor(1, 1, state)
+
+    resize(5, 10, vt)
   end)
 
   pending('90vttest_01-movement-1', function() end)

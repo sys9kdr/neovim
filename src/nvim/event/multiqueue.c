@@ -60,16 +60,16 @@ struct multiqueue_item {
       MultiQueueItem *parent_item;
     } item;
   } data;
-  bool link;  // true: current item is just a link to a node in a child queue
+  bool link;  // Item links to a child queue.
   QUEUE node;
 };
 
 struct multiqueue {
   MultiQueue *parent;
   QUEUE headtail;  // circularly-linked
-  PutCallback put_cb;
+  PutCallback on_put;  // Called on the parent (if any) when an item is enqueued in a child.
   void *data;
-  size_t size;
+  size_t size;  // Number of items in `headtail`, including a parent's links to child items.
 };
 
 typedef struct {
@@ -78,32 +78,31 @@ typedef struct {
   int refcount;
 } MulticastEvent;  ///< Event present on multiple queues.
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "event/multiqueue.c.generated.h"
-#endif
+#include "event/multiqueue.c.generated.h"
 
 static Event NILEVENT = { .handler = NULL, .argv = { NULL } };
 
-MultiQueue *multiqueue_new_parent(PutCallback put_cb, void *data)
+/// Creates a new root (parentless) queue, which may gain child queues via `multiqueue_new_child`.
+MultiQueue *multiqueue_new(PutCallback on_put, void *data)
 {
-  return multiqueue_new(NULL, put_cb, data);
+  return _multiqueue_new(NULL, on_put, data);
 }
 
+/// Creates a new queue as a child of a `parent` queue.
 MultiQueue *multiqueue_new_child(MultiQueue *parent)
   FUNC_ATTR_NONNULL_ALL
 {
   assert(!parent->parent);  // parent cannot have a parent, more like a "root"
-  parent->size++;
-  return multiqueue_new(parent, NULL, NULL);
+  return _multiqueue_new(parent, NULL, NULL);
 }
 
-static MultiQueue *multiqueue_new(MultiQueue *parent, PutCallback put_cb, void *data)
+static MultiQueue *_multiqueue_new(MultiQueue *parent, PutCallback on_put, void *data)
 {
   MultiQueue *rv = xmalloc(sizeof(MultiQueue));
   QUEUE_INIT(&rv->headtail);
   rv->size = 0;
   rv->parent = parent;
-  rv->put_cb = put_cb;
+  rv->on_put = on_put;
   rv->data = data;
   return rv;
 }
@@ -116,6 +115,7 @@ void multiqueue_free(MultiQueue *self)
     MultiQueueItem *item = multiqueue_node_data(q);
     if (self->parent) {
       QUEUE_REMOVE(&item->data.item.parent_item->node);
+      self->parent->size--;
       xfree(item->data.item.parent_item);
     }
     QUEUE_REMOVE(q);
@@ -135,8 +135,18 @@ void multiqueue_put_event(MultiQueue *self, Event event)
 {
   assert(self);
   multiqueue_push(self, event);
-  if (self->parent && self->parent->put_cb) {
-    self->parent->put_cb(self->parent, self->parent->data);
+  if (self->parent && self->parent->on_put) {
+    self->parent->on_put(self->parent, self->parent->data);
+  }
+}
+
+/// Move events from src to dest.
+void multiqueue_move_events(MultiQueue *dest, MultiQueue *src)
+  FUNC_ATTR_NONNULL_ALL
+{
+  while (!multiqueue_empty(src)) {
+    Event event = multiqueue_get(src);
+    multiqueue_put_event(dest, event);
   }
 }
 
@@ -195,12 +205,14 @@ static Event multiqueueitem_get_event(MultiQueueItem *item, bool remove)
     // remove the child node
     if (remove) {
       QUEUE_REMOVE(&child->node);
+      linked->size--;
       xfree(child);
     }
   } else {
     // remove the corresponding link node in the parent queue
     if (remove && item->data.item.parent_item) {
       QUEUE_REMOVE(&item->data.item.parent_item->node);
+      item->data.item.parent_item->data.queue->parent->size--;  // Link's queue is the child.
       xfree(item->data.item.parent_item);
       item->data.item.parent_item = NULL;
     }
@@ -212,6 +224,7 @@ static Event multiqueueitem_get_event(MultiQueueItem *item, bool remove)
 static Event multiqueue_remove(MultiQueue *self)
 {
   assert(!multiqueue_empty(self));
+  assert(self->size > 0);
   QUEUE *h = QUEUE_HEAD(&self->headtail);
   QUEUE_REMOVE(h);
   MultiQueueItem *item = multiqueue_node_data(h);
@@ -229,13 +242,14 @@ static void multiqueue_push(MultiQueue *self, Event event)
   item->data.item.event = event;
   item->data.item.parent_item = NULL;
   QUEUE_INSERT_TAIL(&self->headtail, &item->node);
-  if (self->parent) {
+  if (self->parent != NULL) {
     // push link node to the parent queue
     item->data.item.parent_item = xmalloc(sizeof(MultiQueueItem));
     item->data.item.parent_item->link = true;
     item->data.item.parent_item->data.queue = self;
     QUEUE_INSERT_TAIL(&self->parent->headtail,
                       &item->data.item.parent_item->node);
+    self->parent->size++;
   }
   self->size++;
 }

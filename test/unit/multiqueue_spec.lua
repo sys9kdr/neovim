@@ -1,5 +1,6 @@
 local t = require('test.unit.testutil')
-local itp = t.gen_itp(it)
+local describe, before_each = t.describe, t.before_each
+local itp = t.gen_itp(t.it)
 
 local child_call_once = t.child_call_once
 local cimport = t.cimport
@@ -23,9 +24,13 @@ describe('multiqueue (multi-level event-queue)', function()
     multiqueue.multiqueue_free(q)
   end
 
+  local function size(q)
+    return tonumber(multiqueue.multiqueue_size(q))
+  end
+
   before_each(function()
     child_call_once(function()
-      parent = multiqueue.multiqueue_new_parent(ffi.NULL, ffi.NULL)
+      parent = multiqueue.multiqueue_new(ffi.NULL, ffi.NULL)
       child1 = multiqueue.multiqueue_new_child(parent)
       child2 = multiqueue.multiqueue_new_child(parent)
       child3 = multiqueue.multiqueue_new_child(parent)
@@ -45,6 +50,7 @@ describe('multiqueue (multi-level event-queue)', function()
     eq(3, multiqueue.multiqueue_size(child1))
     eq(4, multiqueue.multiqueue_size(child2))
     eq(2, multiqueue.multiqueue_size(child3))
+    eq(9, size(parent))
   end)
 
   itp('keeps count of removed events', function()
@@ -70,16 +76,19 @@ describe('multiqueue (multi-level event-queue)', function()
     eq('c2i2', get(parent))
     eq('c2i3', get(parent))
     eq('c2i4', get(parent))
+    eq({ 0, 0, 2, 2 }, { size(child1), size(child2), size(child3), size(parent) })
   end)
 
   itp('removing from child removes from parent', function()
     eq('c2i1', get(child2))
     eq('c2i2', get(child2))
     eq('c1i1', get(child1))
+    eq({ 2, 2, 6 }, { size(child1), size(child2), size(parent) })
     eq('c1i2', get(parent))
     eq('c1i3', get(parent))
     eq('c2i3', get(parent))
     eq('c2i4', get(parent))
+    eq({ 0, 0, 2 }, { size(child1), size(child2), size(parent) })
   end)
 
   itp('removing from child at the beginning of parent', function()
@@ -140,6 +149,7 @@ describe('multiqueue (multi-level event-queue)', function()
 
   itp('removes from parent queue when child is freed', function()
     free(child2)
+    eq(5, size(parent))
     eq('c1i1', get(parent))
     eq('c1i2', get(parent))
     eq('c1i3', get(parent))

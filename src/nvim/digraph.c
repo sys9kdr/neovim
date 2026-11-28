@@ -19,10 +19,10 @@
 #include "nvim/ex_docmd.h"
 #include "nvim/ex_getln.h"
 #include "nvim/garray.h"
-#include "nvim/getchar.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/highlight_defs.h"
+#include "nvim/input.h"
 #include "nvim/keycodes.h"
 #include "nvim/mapping.h"
 #include "nvim/mbyte.h"
@@ -53,9 +53,7 @@ static const char e_digraph_argument_must_be_one_character_str[]
 static const char e_digraph_setlist_argument_must_be_list_of_lists_with_two_items[]
   = N_("E1216: digraph_setlist() argument must be a list of lists with two items");
 
-#ifdef INCLUDE_GENERATED_DECLARATIONS
-# include "digraph.c.generated.h"
-#endif
+#include "digraph.c.generated.h"
 // digraphs added by the user
 static garray_T user_digraphs = { 0, 0, (int)sizeof(digr_T), 10, NULL };
 
@@ -1023,6 +1021,7 @@ static digr_T digraphdefault[] =
   { '?', '=', 0x2245 },
   { '?', '2', 0x2248 },
   { '=', '?', 0x224c },
+  { '.', '=', 0x2250 },
   { 'H', 'I', 0x2253 },
   { '!', '=', 0x2260 },
   { '=', '3', 0x2261 },
@@ -1053,8 +1052,8 @@ static digr_T digraphdefault[] =
   { 'T', 'R', 0x2315 },
   { 'I', 'u', 0x2320 },
   { 'I', 'l', 0x2321 },
-  { '<', '/', 0x2329 },
-  { '/', '>', 0x232a },
+  { '<', '[', 0x27e8 },
+  { ']', '>', 0x27e9 },
 #define DG_START_OTHER2 0x2423
   { 'V', 's', 0x2423 },
   { '1', 'h', 0x2440 },
@@ -1201,6 +1200,8 @@ static digr_T digraphdefault[] =
   { '*', '_', 0x3005 },
   { ';', '_', 0x3006 },
   { '0', '_', 0x3007 },
+  { '<', '/', 0x3008 },
+  { '/', '>', 0x3009 },
   { '<', '+', 0x300a },
   { '>', '+', 0x300b },
   { '<', '\'', 0x300c },
@@ -1790,7 +1791,7 @@ void digraph_getlist_common(bool list_all, typval_T *rettv)
   }
 }
 
-struct dg_header_entry {
+static struct dg_header_entry {
   int dg_start;
   const char *dg_header;
 } header_table[] = {
@@ -1850,10 +1851,7 @@ static void printdigraph(const digr_T *dp, result_T *previous)
 
   // Make msg_col a multiple of list_width by using spaces.
   if (msg_col % list_width != 0) {
-    int spaces = (msg_col / list_width + 1) * list_width - msg_col;
-    while (spaces--) {
-      msg_putchar(' ');
-    }
+    msg_advance((msg_col / list_width + 1) * list_width);
   }
 
   char *p = &buf[0];
@@ -2081,6 +2079,15 @@ void ex_loadkeymap(exarg_T *eap)
 
   if (!getline_equal(eap->ea_getline, eap->cookie, getsourceline)) {
     emsg(_("E105: Using :loadkeymap not in a sourced file"));
+    return;
+  }
+
+  if (eap->skip) {
+    char *line;
+    // The rest of the script is the keymap, read it and throw it away.
+    while ((line = eap->ea_getline(0, eap->cookie, 0, true)) != NULL) {
+      xfree(line);
+    }
     return;
   }
 
